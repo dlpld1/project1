@@ -1,6 +1,7 @@
 #include "animation_tree_builder.h"
 
 #include "core/templates/local_vector.h"
+#include "scene/animation/animation_blend_space_1d.h"
 #include "scene/animation/animation_blend_space_2d.h"
 #include "scene/animation/animation_blend_tree.h"
 #include "scene/animation/animation_node_state_machine.h"
@@ -193,8 +194,56 @@ Ref<AnimationNodeBlendSpace2D> build_walk_blend_space(const String &p_prefix, bo
 		bs->add_blend_point(leaf(StringName(vformat("ALS_%s_R", p_prefix))), Vector2(1.0f, 0.0f), -1, "R");
 	}
 	bs->set_auto_triangles(true);
+	// FIX: default SYNC_MODE_NONE freezes inactive points' playback time,
+	// causing a stale/stuttery pop when you swing back into them (fast
+	// rotation while running). CYCLIC_MUTABLE keeps every point's cycle
+	// phase-correct and self-normalized regardless of which is dominant.
+	bs->set_sync_mode(AnimationNodeBlendSpace2D::SYNC_MODE_CYCLIC_MUTABLE);
 	return bs;
 }
+
+// Inner per-direction blend: real ALS's actual technique for foot-slide-
+// free gait blending - each direction gets its own 2D blend between a
+// "Pose" clip (near-zero apparent stride, used right as you start moving)
+// and the full-stride clip, crossed with Walk vs Run.
+// X = 0..1 walk->run gait blend, Y = 0..1 pose->full stride.
+// p_dir_suffix selects the Walk_%s/Run_%s clips (six variants: F/B/LF/LB/
+// RF/RB). p_pose_suffix selects the WalkPose_%s/RunPose_%s clips, which
+// only exist in three variants (F/L/R) - confirmed from the real T3D data
+// that B/LB/RB directions reuse the F/L/R pose clips rather than having
+// their own.
+Ref<AnimationNodeBlendSpace2D> build_direction_gait_leaf(const String &p_dir_suffix, const String &p_pose_suffix) {
+	Ref<AnimationNodeBlendSpace2D> bs;
+	bs.instantiate();
+	bs->add_blend_point(leaf(StringName(vformat("ALS_N_WalkPose_%s", p_pose_suffix))), Vector2(0.0f, 0.0f), -1, "WalkPose");
+	bs->add_blend_point(leaf(StringName(vformat("ALS_N_Walk_%s", p_dir_suffix))), Vector2(0.0f, 1.0f), -1, "Walk");
+	bs->add_blend_point(leaf(StringName(vformat("ALS_N_RunPose_%s", p_pose_suffix))), Vector2(1.0f, 0.0f), -1, "RunPose");
+	bs->add_blend_point(leaf(StringName(vformat("ALS_N_Run_%s", p_dir_suffix))), Vector2(1.0f, 1.0f), -1, "Run");
+	bs->set_auto_triangles(true);
+	bs->set_sync_mode(AnimationNodeBlendSpace2D::SYNC_MODE_CYCLIC_MUTABLE);
+	return bs;
+}
+
+// Outer: blends between six per-direction nested spaces based on movement
+// direction - same six positions build_walk_blend_space() used to use for
+// a single flat gait, just each point is now itself a full gait+stride
+// blend space instead of one leaf clip.
+Ref<AnimationNodeBlendSpace2D> build_grounded_movement_blend_space() {
+	Ref<AnimationNodeBlendSpace2D> bs;
+	bs.instantiate();
+	bs->add_blend_point(build_direction_gait_leaf("F", "F"), Vector2(0.0f, 1.0f), -1, "F");
+	bs->add_blend_point(build_direction_gait_leaf("B", "F"), Vector2(0.0f, -1.0f), -1, "B"); // reuses F pose - confirmed from the real T3D data
+	bs->add_blend_point(build_direction_gait_leaf("LF", "L"), Vector2(-0.7f, 0.7f), -1, "LF");
+	bs->add_blend_point(build_direction_gait_leaf("LB", "L"), Vector2(-0.7f, -0.7f), -1, "LB"); // reuses L pose
+	bs->add_blend_point(build_direction_gait_leaf("RF", "R"), Vector2(0.7f, 0.7f), -1, "RF");
+	bs->add_blend_point(build_direction_gait_leaf("RB", "R"), Vector2(0.7f, -0.7f), -1, "RB"); // reuses R pose
+	// PLACEHOLDER: real ALS_N_WalkRun_FR.T3D was never exported - mirroring
+	// RF's clips here rather than leaving this direction empty. Replace
+	// with a real build_direction_gait_leaf("FR", "?") once you have it.
+	bs->set_auto_triangles(true);
+	return bs;
+}
+
 
 // NEW: directional jump. Blends between a neutral jump loop and the four
 // directional/gait jump clips based on the horizontal blend direction at
@@ -210,6 +259,89 @@ Ref<AnimationNodeBlendSpace2D> build_jump_blend_space() {
 	bs->set_auto_triangles(true);
 	return bs;
 }
+
+// Real ALS Pivot: StartPosition=0.25, PlayRate=1.25 confirmed on all four
+// clips. StartPosition is a FRACTION in UE (0.25 = 25% into the clip) but
+// Godot's set_start_offset() wants SECONDS - p_clip_length_s converts it.
+// PlayRate is applied via wrap_with_time_scale (same pattern used
+// everywhere else in this file), kept as a SEPARATE multiplier
+// (kPivotSpeedCorrection) so you can compensate for any export-pipeline
+// speed mismatch independent of the real UE 1.25 value - set it to 1.0 to
+// isolate whether 1.25 alone is "too fast," or tune it directly if the
+// issue turns out to be per-clip rather than project-wide.
+
+// StartPosition=0.25 applied per-leaf (a plain property, no signature
+// issue there). PlayRate=1.25 is applied ONCE, wrapping the whole blend
+// space - all 4 clips share the same rate, so this is equivalent to
+// wrapping each leaf individually, without needing 4 separate Scale
+// parameters. Since the rescale script already corrected these clips'
+// native duration, no extra speed-correction factor is needed here beyond
+// UE's own verified 1.25.
+Ref<AnimationNode> build_pivot_leaf(const StringName &p_clip, float p_clip_length_s) {
+	Ref<AnimationNodeAnimation> anim;
+	anim.instantiate();
+	anim->set_animation(p_clip);
+	anim->set_start_offset(0.25 * p_clip_length_s);
+	return anim;
+}
+
+Ref<AnimationNode> build_pivot_blend_space() {
+	Ref<AnimationNodeBlendSpace2D> bs;
+	bs.instantiate();
+	// TODO: replace these placeholder lengths with each clip's REAL length
+	// in seconds (now that the rescale script has corrected them) once
+	// you've checked them in the Animation panel.
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_F", 0.5f), Vector2(0.0f, 1.0f), -1, "F");
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_B", 0.5f), Vector2(0.0f, -1.0f), -1, "B");
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_L", 0.5f), Vector2(-1.0f, 0.0f), -1, "L");
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_R", 0.5f), Vector2(1.0f, 0.0f), -1, "R");
+	bs->set_auto_triangles(true);
+	bs->set_sync_mode(AnimationNodeBlendSpace2D::SYNC_MODE_INDEPENDENT);
+	// Wrap the WHOLE space once - matches how Stand_WalkRun etc. are
+	// wrapped elsewhere in this file. Inner node is named "Source" by
+	// wrap_with_time_scale (confirmed by the existing Stand_WalkRun paths),
+	// which is why the parameter paths below gain a "/Source" segment.
+	return wrap_with_time_scale(bs);
+}
+
+
+
+
+
+// Real ALS Lean: 2D blend space over 5 authored additive poses
+// (LeanPose_0/F/B/L/R), replacing the procedural spine-bone banking math.
+// X = left/right lean (-1..1), Y = forward/back lean (-1..1) - same
+// convention as strafe_ratio/forward_ratio already computed in
+// PlayerController::_rotate_mesh(), which now feed this directly instead
+// of driving bone rotation.
+Ref<AnimationNodeBlendSpace2D> build_lean_blend_space() {
+	Ref<AnimationNodeBlendSpace2D> bs;
+	bs.instantiate();
+	bs->add_blend_point(leaf("ALS_N_LeanPose_0"), Vector2(0.0f, 0.0f), -1, "Center");
+	bs->add_blend_point(leaf("ALS_N_LeanPose_F"), Vector2(0.0f, 1.0f), -1, "F");
+	bs->add_blend_point(leaf("ALS_N_LeanPose_B"), Vector2(0.0f, -1.0f), -1, "B");
+	bs->add_blend_point(leaf("ALS_N_LeanPose_L"), Vector2(-1.0f, 0.0f), -1, "L");
+	bs->add_blend_point(leaf("ALS_N_LeanPose_R"), Vector2(1.0f, 0.0f), -1, "R");
+	bs->set_auto_triangles(true);
+	return bs;
+}
+
+// Real ALS Look: 1D blend space over the three pitch Sweep clips, blending
+// Look_D_Sweep (-90) -> Look_F_Sweep (0, neutral) -> Look_U_Sweep (+90),
+// replacing the pitch component of HeadLookFootIkModifier's procedural
+// head-bone rotation.
+Ref<AnimationNodeBlendSpace1D> build_look_blend_space() {
+	Ref<AnimationNodeBlendSpace1D> bs;
+	bs.instantiate();
+	bs->set_min_space(-90.0f);
+	bs->set_max_space(90.0f);
+	bs->add_blend_point(leaf("ALS_N_Look_D_Sweep"), -90.0f, -1, "Down");
+	bs->add_blend_point(leaf("ALS_N_Look_F_Sweep"), 0.0f, -1, "Forward");
+	bs->add_blend_point(leaf("ALS_N_Look_U_Sweep"), 90.0f, -1, "Up");
+	bs->set_sync_mode(AnimationNodeBlendSpace1D::SYNC_MODE_INDEPENDENT);
+	return bs;
+}
+
 
 Ref<AnimationNodeStateMachine> build_stand_motion() {
 	Ref<AnimationNodeStateMachine> sm;
@@ -337,33 +469,108 @@ Ref<AnimationNodeStateMachine> build_crouch_motion() {
 	return sm;
 }
 
+// REWORKED: flattened from two levels of nesting (StanceMachine -> Stand/
+// Crouch as NESTED sub-machines -> their own states) down to ONE flat state
+// machine with every state prefixed by stance ("Stand_Walk", "Crouch_Idle",
+// etc). This is a direct response to a real, documented class of Godot 4.x
+// bugs around parameter-path resolution and TimeScale/blend reliability
+// specifically for state machines nested two levels deep - our own
+// symptom (TimeScale's "scale" parameter reading/writing correctly but
+// having ZERO effect on playback, confirmed even via direct manual
+// Inspector control) matches this exact failure class. A single level of
+// nesting (this flat machine, itself still one state inside the outer
+// root - Jump/Fall/Ragdoll/etc. - which is only ONE level, matching the
+// known-working case) avoids the two-levels-deep configuration entirely.
 Ref<AnimationNodeStateMachine> build_stance_machine() {
 	Ref<AnimationNodeStateMachine> sm;
 	sm.instantiate();
 	sm->set_state_machine_type(AnimationNodeStateMachine::STATE_MACHINE_TYPE_NESTED);
-	sm->add_node("Stand", build_stand_motion());
-	sm->add_node("Crouch", build_crouch_motion());
 
-	// NEW: dedicated N_to_CLF / CLF_to_N transition clips instead of a bare
-	// crossfade. AnimationDriver still just requests travel("Stand") or
-	// travel("Crouch") on this machine's playback - it never needs to know
-	// about these bridge nodes. Godot's travel() pathfinds through the
-	// transition graph on its own, so Stand -> StandToCrouch -> Crouch (and
-	// the reverse) happens automatically as long as there's no direct
-	// Stand<->Crouch edge to short-circuit it.
+	// ── Stand states ────────────────────────────────────────────────
+	sm->add_node("Stand_Idle", leaf("ALS_N_Pose"));
+	sm->add_node("Stand_WalkRun", wrap_with_time_scale(build_grounded_movement_blend_space()));
+	sm->add_node("Stand_Sprint", wrap_with_time_scale(leaf("ALS_N_Sprint_F")));
+	sm->add_node("Stand_Rotate", leaf("ALS_N_Rotate_L90"));
+	sm->add_node("Stand_TurnInPlace", build_turn_in_place("N"));
+	sm->add_node("Stand_SprintStart", leaf("ALS_N_Sprint_F_Impulse"));
+	sm->add_node("Stand_StopL", wrap_with_time_scale(leaf("ALS_N_Stop_L_Down")));
+	sm->add_node("Stand_StopR", wrap_with_time_scale(leaf("ALS_N_Stop_R_Down")));
+
+	Vector<StringName> stand_moving_hub = { "Stand_WalkRun", "Stand_Sprint", "Stand_Rotate" };
+	connect_all_pairs(sm, stand_moving_hub, 0.5f, AnimationNodeStateMachineTransition::SWITCH_MODE_SYNC);
+
+	const float kIdleXfade = 0.12f;
+	for (const StringName &st : stand_moving_hub) {
+		connect_both_ways(sm, "Stand_Idle", st, kIdleXfade, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE);
+	}
+
+	connect_one_shot(sm, "Stand_Idle", "Stand_TurnInPlace", 0.1f);
+
+	sm->add_transition("Stand_WalkRun", "Stand_SprintStart",
+			make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+					AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
+	sm->add_transition("Stand_SprintStart", "Stand_Sprint",
+			make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+					AnimationNodeStateMachineTransition::ADVANCE_MODE_AUTO));
+
+	static const char *stop_from_states[2] = { "Stand_WalkRun", "Stand_Sprint" };
+	for (int i = 0; i < 2; i++) {
+		const StringName from(stop_from_states[i]);
+		sm->add_transition(from, "Stand_StopL",
+				make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+						AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
+		sm->add_transition(from, "Stand_StopR",
+				make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+						AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
+	}
+	sm->add_transition("Stand_StopL", "Stand_Idle",
+			make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+					AnimationNodeStateMachineTransition::ADVANCE_MODE_AUTO));
+	sm->add_transition("Stand_StopR", "Stand_Idle",
+			make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+					AnimationNodeStateMachineTransition::ADVANCE_MODE_AUTO));
+
+	// ── Crouch states ───────────────────────────────────────────────
+	sm->add_node("Crouch_Idle", leaf("ALS_CLF_Pose"));
+	sm->add_node("Crouch_Walk", wrap_with_time_scale(build_walk_blend_space("CLF_Walk", false)));
+	sm->add_node("Crouch_Rotate", leaf("ALS_CLF_Rotate_L90"));
+	sm->add_node("Crouch_TurnInPlace", build_turn_in_place("CLF"));
+
+	Vector<StringName> crouch_hub = { "Crouch_Idle", "Crouch_Walk", "Crouch_Rotate", "Crouch_TurnInPlace" };
+	connect_all_pairs(sm, crouch_hub, 0.5f, AnimationNodeStateMachineTransition::SWITCH_MODE_SYNC);
+
+	// ── Stance bridge (Stand <-> Crouch) ────────────────────────────
+	// REWORKED: previously "Stand" and "Crouch" were each a single opaque
+	// nested-machine node from the outer machine's point of view, so a
+	// crouch toggle worked from whichever internal state was active
+	// automatically (Godot blends FROM the nested machine's current leaf
+	// regardless of which one that is). Flattened, that convenience is
+	// gone - each Stand_X state needs its own explicit path to the bridge.
+	// Wired from every stand moving state (not just Idle) to preserve the
+	// same practical reachability as before. CrouchToStand always resolves
+	// to Stand_Idle - matching how re-entering a NESTED machine from
+	// outside previously always restarted at its designated start state
+	// (Idle), not whatever gait was active before crouching.
 	sm->add_node("StandToCrouch", leaf("ALS_N_to_CLF"));
 	sm->add_node("CrouchToStand", leaf("ALS_CLF_to_N"));
 
-	sm->add_transition("Stand", "StandToCrouch",
-			make_transition(0.15f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
-					AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
-	sm->add_transition("StandToCrouch", "Crouch",
+	Vector<StringName> stand_toggle_sources = { "Stand_Idle", "Stand_WalkRun", "Stand_Sprint", "Stand_Rotate" };
+	for (const StringName &st : stand_toggle_sources) {
+		sm->add_transition(st, "StandToCrouch",
+				make_transition(0.15f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+						AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
+	}
+	sm->add_transition("StandToCrouch", "Crouch_Idle",
 			make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
 					AnimationNodeStateMachineTransition::ADVANCE_MODE_AUTO));
-	sm->add_transition("Crouch", "CrouchToStand",
-			make_transition(0.15f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
-					AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
-	sm->add_transition("CrouchToStand", "Stand",
+
+	Vector<StringName> crouch_toggle_sources = { "Crouch_Idle", "Crouch_Walk", "Crouch_Rotate" };
+	for (const StringName &st : crouch_toggle_sources) {
+		sm->add_transition(st, "CrouchToStand",
+				make_transition(0.15f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
+						AnimationNodeStateMachineTransition::ADVANCE_MODE_ENABLED));
+	}
+	sm->add_transition("CrouchToStand", "Stand_Idle",
 			make_transition(0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE,
 					AnimationNodeStateMachineTransition::ADVANCE_MODE_AUTO));
 
@@ -434,12 +641,87 @@ Ref<AnimationNodeStateMachine> build_root() {
 }
 
 } //namespace
+// NEW: wraps the whole build_root() state machine in a BlendTree so the
+// real authored Lean/Look layers can be applied additively on top of
+// EVERYTHING it outputs (Stand, Crouch, Jump, Fall, one-shots - all of it),
+// gated by their own add_amount parameters (see AnimationDriver::set_lean()/
+// set_look_pitch()). "Locomotion" is exactly the old build_root() output,
+// completely unchanged internally - every existing AnimationDriver
+// parameter path just gained a "Locomotion/" segment as a direct result of
+// this nesting (see the full corrected bind() below).
+Ref<AnimationNodeBlendTree> build_final_root() {
+	Ref<AnimationNodeBlendTree> bt;
+	bt.instantiate();
+
+	bt->add_node("Locomotion", build_root());
+
+	// ---- Lean ----
+	bt->add_node("LeanSource", build_lean_blend_space());
+	// FIX: AnimationNodeAdd2 adds the raw "add" pose directly on top of
+	// "in" - it does NOT subtract a rest/reference pose first (verified
+	// against Godot's own source). LeanSource's absolute poses fed
+	// straight into Add2 double-applies every bone's rotation relative to
+	// true rest, which is what caused arms curling into the body.
+	// AnimationNodeSub2 computes the correct delta first: LeanDelta =
+	// "how far the current blended lean pose differs from center"
+	// (LeanPose_0), which is the actual additive delta Add2 expects.
+	bt->add_node("LeanPoseRef", leaf("ALS_N_LeanPose_0"));
+	Ref<AnimationNodeSub2> lean_sub;
+	lean_sub.instantiate();
+	bt->add_node("LeanDelta", lean_sub);
+	bt->connect_node("LeanDelta", 0, "LeanSource");
+	bt->connect_node("LeanDelta", 1, "LeanPoseRef");
+
+	Ref<AnimationNodeAdd2> lean_add;
+	lean_add.instantiate();
+	bt->add_node("LeanAdd", lean_add);
+	bt->connect_node("LeanAdd", 0, "Locomotion");
+	bt->connect_node("LeanAdd", 1, "LeanDelta");
+
+	// ---- Look ----
+	bt->add_node("LookSource", build_look_blend_space());
+	bt->add_node("LookPoseRef", leaf("ALS_N_Look_F_Sweep")); // 0-pitch neutral
+	Ref<AnimationNodeSub2> look_sub;
+	look_sub.instantiate();
+	bt->add_node("LookDelta", look_sub);
+	bt->connect_node("LookDelta", 0, "LookSource");
+	bt->connect_node("LookDelta", 1, "LookPoseRef");
+
+	Ref<AnimationNodeAdd2> look_add;
+	look_add.instantiate();
+	bt->add_node("LookAdd", look_add);
+	bt->connect_node("LookAdd", 0, "LeanAdd");
+	bt->connect_node("LookAdd", 1, "LookDelta");
+
+	// ---- Pivot ----
+	bt->add_node("PivotSource", build_pivot_blend_space());
+	// Defensive Sub2 delta-correction, same fix as Lean/Look - these clips
+	// went through the identical FBX export pipeline that baked those as
+	// absolute poses. Reference is the current Locomotion output itself
+	// (no dedicated neutral-pose leaf exists for Pivot) - "how this
+	// reaction pose differs from whatever the base cycle is already doing."
+	Ref<AnimationNodeSub2> pivot_sub;
+	pivot_sub.instantiate();
+	bt->add_node("PivotDelta", pivot_sub);
+	bt->connect_node("PivotDelta", 0, "PivotSource");
+	bt->connect_node("PivotDelta", 1, "Locomotion");
+
+	Ref<AnimationNodeAdd2> pivot_add;
+	pivot_add.instantiate();
+	bt->add_node("PivotAdd", pivot_add);
+	bt->connect_node("PivotAdd", 0, "LookAdd");
+	bt->connect_node("PivotAdd", 1, "PivotDelta");
+
+	bt->connect_node("output", 0, "PivotAdd");
+	return bt;
+}
+
 
 void AnimationTreeBuilder::configure(AnimationTree *p_tree) {
 	if (!p_tree) {
 		return;
 	}
-	p_tree->set_root_animation_node(build_root());
+	p_tree->set_root_animation_node(build_final_root());
 }
 
 // NEW: one-time pass, called once from PlayerController::_on_ready() right

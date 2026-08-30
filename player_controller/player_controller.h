@@ -8,6 +8,7 @@
 #include "animation_module/climb_controller.h"
 #include "animation_module/swim_controller.h"
 #include "animation_module/weapon_aim_ik.h"
+   #include "animation_module/als_curve_data.h"
 
 #include "core/input/input.h"
 #include "core/object/class_db.h"
@@ -41,6 +42,7 @@ public:
 	};
 
 private:
+	 AlsCurveData _als_curves;
 	// ── tunables ─────────────────────────────────────────────────────────────
 	float _walk_speed = 5.0f;
 	float _sprint_speed = 9.0f;
@@ -54,6 +56,43 @@ private:
 	float _run_speed = 7.0f;
 	float _crouch_speed = 2.5f;
 
+	// NEW: whether a movement key was actually pressed THIS tick - cached
+	// once, read by both _resolve_motion_state() and _rotate_mesh() so
+	// neither has to rely on velocity magnitude alone to decide "moving,"
+	// which flickers false for a frame or two during fast direction
+	// reversals (velocity vector swings through ~0 magnitude even with
+	// input still held). See the fix notes for the 0.04-threshold bug.
+	bool _has_move_input = false;
+
+	// NEW: how much the body's own turn rate contributes to Lean, on top of
+	// the existing strafe-based contribution - see the fix notes for why
+	// strafe alone barely shows anything while running forward and turning
+	// the camera. _turn_lean_reference_deg_s is the turn rate (deg/sec)
+	// that produces FULL lean contribution from this source - a reasonable
+	// starting point is whatever _move_turn_speed is, since that's the
+	// fastest the body can actually turn while moving.
+	float _turn_lean_scale = 0.6f;
+	float _turn_lean_reference_deg_s = 180.0f;
+
+
+	enum class PivotPhase : uint8_t { NONE,
+	FIRST,
+	SECOND };
+	PivotPhase _pivot_phase = PivotPhase::NONE;
+	float _pivot_phase_timer = 0.0f;
+	float _pivot_first_duration = 0.2f;
+	float _pivot_second_duration = 0.25f;
+	float _pivot_speed_limit = 2.0f;
+
+	Stance _cached_frame_stance = Stance::STANDING;
+	MotionState _cached_frame_motion = MotionState::IDLE;
+	float _cached_strafe_ratio = 0.0f;
+	float _cached_forward_ratio = 0.0f;
+
+
+
+
+
 	// NEW: stride/play-rate matching (see LocomotionFrame::anim_speed and
 	// wrap_with_time_scale() in animation_tree_builder.cpp). This is
 	// "whatever speed the actual clip was mocapped/authored at" - NOT
@@ -64,10 +103,10 @@ private:
 	// character's real speed drifts from these (a speed buff, a slope,
 	// sprint acceleration ramping up, etc). If you don't know your clips'
 	// authored speed, leave these alone.
-	float _walk_anim_speed = 5.0f;
-	float _run_anim_speed = 7.0f;
-	float _sprint_anim_speed = 9.0f;
-	float _crouch_anim_speed = 2.5f;
+	float _walk_anim_speed = 2.6044f; // was 5.0f
+	float _run_anim_speed = 3.6461f; // was 7.0f
+	float _sprint_anim_speed = 4.6879f; // was 9.0f
+	float _crouch_anim_speed = 1.3022f; // was 2.5f
 
 	// NEW: see the RotationMode enum comment above.
 	RotationMode _rotation_mode = RotationMode::LOOKING_DIRECTION; // default preserves existing behavior
@@ -206,7 +245,15 @@ private:
 	float _lean_alpha_in_speed_forward = 20.0f; // per second, alpha rising while moving forward-dominant
 	float _lean_alpha_in_speed_strafe = 12.0f; // per second, alpha rising while strafing left/right
 	float _lean_alpha_in_speed_backward = 6.0f; // per second, alpha rising while holding S (backward-dominant)
-	float _lean_alpha_out_speed = 1.0f; // per second, alpha falling (dropping back to Walk/Idle) - shared, direction doesn't matter on the way out
+	float _lean_alpha_out_speed = 1.0f;
+	// per second, alpha falling (dropping back to Walk/Idle) - shared, direction doesn't matter on the way out
+	// NEW: scales strafe_ratio/forward_ratio (both -1..1) before they reach
+	// the real Lean blend space - lower = less extreme lean pose. The old
+	// _lean_amount_deg/_forward_lean_amount_deg tunables no longer apply
+	// here (those only ever fed the old procedural bone rotation) - this is
+	// the one that controls lean intensity now.
+	float _lean_pose_scale = 0.5f;
+
 	// NEW: forward/backward lean - tips the torso forward while
 	// accelerating/moving forward, and back while moving backward, the
 	// same shape as the strafe roll above but on the pitch axis instead of

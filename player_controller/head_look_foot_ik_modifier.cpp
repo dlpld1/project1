@@ -154,21 +154,21 @@ void HeadLookFootIkModifier::_apply_head_look(Skeleton3D *p_sk) {
 	const Basis pitch(Vector3(1, 0, 0), Math::deg_to_rad(_look_pitch_deg));
 	const Quaternion extra = (yaw * pitch).get_rotation_quaternion();
 
-	const Quaternion current = p_sk->get_bone_pose_rotation(_bone_head);
-	p_sk->set_bone_pose_rotation(_bone_head, current * extra);
+	// CHANGED: no longer composes on top of whatever AnimationTree wrote
+	// for this bone - the head bone is now owned completely by yaw+pitch
+	// here, every frame. It used to be additive-on-top specifically
+	// because nothing else touched the head bone; that stopped being true
+	// once the Look additive layer (Look_*_Sweep clips) started animating
+	// it too, and composing two independently-sourced rotations on the
+	// same bone every frame is what caused the yaw-snap/pitch-instability -
+	// see the fix notes in this file.
+	p_sk->set_bone_pose_rotation(_bone_head, extra);
 }
 
 void HeadLookFootIkModifier::_apply_foot_ik(Skeleton3D *p_sk, float p_dt) {
 
 Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 	const float capsule_y_dbg = skel_parent_dbg ? skel_parent_dbg->get_global_transform().origin.y : -999.0f;
-	print_line(vformat("[Tune] id=%d capsule_y=%.4f skel_y=%.4f l_local_foot_y=%.4f r_local_foot_y=%.4f ray_len=%.2f",
-			get_instance_id(),
-			capsule_y_dbg,
-			p_sk->get_global_transform().origin.y,
-			p_sk->get_bone_global_pose(_bone_l_foot).origin.y,
-			p_sk->get_bone_global_pose(_bone_r_foot).origin.y,
-			_foot_ray_length));
 
 	Ref<World3D> world = p_sk->get_world_3d();
 	if (world.is_null()) {
@@ -182,6 +182,32 @@ Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 	const Transform3D skel_xform = p_sk->get_global_transform();
 
 	bool l_hit = false, r_hit = false;
+
+		// NEW: real curve-driven foot lock, using actual authored FootLock_L/R
+	// data extracted directly from ALS's source clips (no data for this
+	// existed anywhere importable through Godot's or Blender's FBX
+	// importers - see AlsCurveData). Engage/disengage is EDGE-DETECTED:
+	// the instant a lock engages, capture the foot's current world
+	// position once and hold it there - exactly the "hold a fixed point,
+	// let the two-bone IK naturally stretch/bend as the hip keeps moving"
+	// approach the idle-turn foot-lock attempt used earlier, except this
+	// time the engage/disengage timing comes from real per-frame authored
+	// data instead of a heuristic - which is what made that earlier
+	// attempt unreliable and this one trustworthy.
+	const bool l_should_lock = Math::abs(_curve_lock_l) > 0.5f;
+	const bool r_should_lock = Math::abs(_curve_lock_r) > 0.5f;
+
+	const Vector3 l_foot_world_now = (skel_xform * p_sk->get_bone_global_pose(_bone_l_foot)).origin;
+	const Vector3 r_foot_world_now = (skel_xform * p_sk->get_bone_global_pose(_bone_r_foot)).origin;
+
+	if (l_should_lock && !_l_curve_locked) {
+		_l_locked_world = l_foot_world_now;
+	}
+	if (r_should_lock && !_r_curve_locked) {
+		_r_locked_world = r_foot_world_now;
+	}
+	_l_curve_locked = l_should_lock;
+	_r_curve_locked = r_should_lock;
 
 	// FIX (floats forever): "hold last value on a miss" fixed the flight-
 	// phase bob, but a foot that NEVER gets a real hit again (capsule
@@ -212,14 +238,6 @@ Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 			r_time_since_hit = 0.0f;
 			float raw_offset = result.position.y - foot_world.y;
 			raw_offset = CLAMP(raw_offset, -_max_foot_correction, _max_foot_correction);
-
-		print_line(vformat("[Tune2] %s hit=YES raw=%.4f current=%.4f pelvis=%.4f foot_world_y=%.4f",
-					p_label,
-					raw_offset, // CHANGED: was result.position.y - foot_world.y (unclamped) - now shows the actual clamped value used
-					r_current,
-					_current_pelvis_offset,
-					foot_world.y));
-
 			r_current = Math::move_toward(r_current, raw_offset, _foot_offset_smoothing * p_dt);
 		} else {
 			r_time_since_hit += p_dt;
@@ -275,7 +293,13 @@ if (_bone_hips != -1) {
 		p_sk->force_update_all_bone_transforms();
 	}
 
-	auto solve_foot = [&](int p_upleg, int p_leg, int p_foot, float p_smoothed_offset, bool p_hit) {
+	auto solve_foot = [&](int p_upleg, int p_leg, int p_foot, float p_smoothed_offset, bool p_hit, bool p_curve_locked, const Vector3 &p_locked_world) {
+		if (p_curve_locked) {
+			// Real authored lock active - ignore the raycast entirely,
+			// target stays exactly where it was when the lock engaged.
+			_apply_two_bone_ik(p_sk, p_upleg, p_leg, p_foot, p_locked_world);
+			return;
+		}
 		if (!p_hit) {
 			return;
 		}
@@ -284,8 +308,8 @@ if (_bone_hips != -1) {
 		target.y += (p_smoothed_offset - _current_pelvis_offset);
 		_apply_two_bone_ik(p_sk, p_upleg, p_leg, p_foot, target);
 	};
-	solve_foot(_bone_l_upleg, _bone_l_leg, _bone_l_foot, _current_l_foot_offset, l_hit);
-	solve_foot(_bone_r_upleg, _bone_r_leg, _bone_r_foot, _current_r_foot_offset, r_hit);
+	solve_foot(_bone_l_upleg, _bone_l_leg, _bone_l_foot, _current_l_foot_offset, l_hit, _l_curve_locked, _l_locked_world);
+	solve_foot(_bone_r_upleg, _bone_r_leg, _bone_r_foot, _current_r_foot_offset, r_hit, _r_curve_locked, _r_locked_world);
 }
 // Port of the AnimBP's "Hand IK" comment block: two TwoBoneIK nodes on
 // hand_l/hand_r, each alpha-gated by an Enable_HandIK_L/R curve. There's no

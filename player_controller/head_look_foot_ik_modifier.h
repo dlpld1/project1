@@ -147,6 +147,11 @@ protected:
 public:
 	bool has_process() const override { return true; }
 
+	void set_curve_foot_lock(float p_lock_l, float p_lock_r) {
+		_curve_lock_l = p_lock_l;
+		_curve_lock_r = p_lock_r;
+	}
+
 private:
 	bool _cache_ready = false;
 	int _bone_head = -1;
@@ -214,6 +219,13 @@ private:
 
 	float _hips_base_local_y = 0.0f;
 	bool _hips_base_cached = false;
+
+	float _curve_lock_l = 0.0f;
+	float _curve_lock_r = 0.0f;
+	Vector3 _l_locked_world;
+	Vector3 _r_locked_world;
+	bool _l_curve_locked = false;
+	bool _r_curve_locked = false;
 
 	RID _self_rid;
 	uint32_t _ground_collision_mask = 1;

@@ -221,12 +221,7 @@ void PlayerController::_on_ready() {
 		// _anim_tree->set_root_motion_track(NodePath("Skeleton3D:mixamorig1_Hips"));
 
 		_anim_tree->set_active(true);
-		print_line(vformat("[ScaleDbg] StopL scale after set = %s",
-				_anim_tree->get("parameters/StanceMachine/Stand/StopL/Scale/scale")));
 		_anim_driver.bind(_anim_tree);
-
-		_anim_tree->set("parameters/StanceMachine/Stand/StopL/Scale/scale", 2.0f);
-		_anim_tree->set("parameters/StanceMachine/Stand/StopR/Scale/scale", 2.0f);
 	}
 
 	if (!_mantle_forward_path.is_empty()) {
@@ -277,6 +272,9 @@ void PlayerController::_on_ready() {
 		}
 	}
 
+	_anim_tree->set("parameters/StanceMachine/Stand_StopL/Scale/scale", 1.5f);
+	_anim_tree->set("parameters/StanceMachine/Stand_StopR/Scale/scale", 1.5f);
+	_als_curves.load("res://animation_data/als_all_curves.json");
 	_sn_fwd = StringName("move_forward");
 	_sn_back = StringName("move_backward");
 	_sn_left = StringName("move_left");
@@ -435,7 +433,12 @@ void PlayerController::_on_physics_process(double p_dt) {
 		return;
 	}
 
+	
+
 	InputFrame f = _sample_input(Input::get_singleton());
+	// NEW: cached once per tick, before anything below reads it - see the
+	// fix notes on the 0.04 velocity-threshold flicker bug.
+	_has_move_input = (f.fwd * f.fwd + f.right * f.right) > 0.0001f;
 	Vector3 vel = get_velocity();
 
 	const bool was_grounded = _on_ground;
@@ -501,6 +504,37 @@ void PlayerController::_on_physics_process(double p_dt) {
 		_move_yaw = wish_yaw;
 	}
 
+	if (_pivot_phase == PivotPhase::NONE && _cached_frame_stance == Stance::STANDING && (_cached_frame_motion == MotionState::RUN || _cached_frame_motion == MotionState::SPRINT) && _anim_driver.get_motion_elapsed() > 0.1f) {
+		const float speed_now = Vector2(vel.x, vel.z).length();
+		if (speed_now < _pivot_speed_limit) {
+			_pivot_phase = PivotPhase::FIRST;
+			_pivot_phase_timer = _pivot_first_duration;
+		}
+	}
+
+	if (_pivot_phase != PivotPhase::NONE) {
+		_pivot_phase_timer -= dt;
+		const Vector2 pivot_dir(CLAMP(_cached_strafe_ratio, -1.0f, 1.0f), CLAMP(_cached_forward_ratio, -1.0f, 1.0f));
+
+		if (_pivot_phase == PivotPhase::FIRST) {
+			const float envelope = CLAMP(1.0f - (_pivot_phase_timer / _pivot_first_duration), 0.0f, 1.0f);
+			_anim_driver.set_pivot(pivot_dir, envelope);
+			if (_pivot_phase_timer <= 0.0f) {
+				_pivot_phase = PivotPhase::SECOND;
+				_pivot_phase_timer = _pivot_second_duration;
+			}
+		} else {
+			const float envelope = CLAMP(_pivot_phase_timer / _pivot_second_duration, 0.0f, 1.0f);
+			_anim_driver.set_pivot(pivot_dir, envelope);
+			if (_pivot_phase_timer <= 0.0f) {
+				_pivot_phase = PivotPhase::NONE;
+				_anim_driver.set_pivot(Vector2(), 0.0f);
+			}
+		}
+	}
+
+
+
 	// Same forward-dominance test as _resolve_motion_state's Sprint/Run
 	// classification (mirrored here on raw input rather than
 	// blend_direction to avoid a circular dependency - movement speed has
@@ -526,8 +560,12 @@ void PlayerController::_on_physics_process(double p_dt) {
 
 	set_velocity(vel);
 	move_and_slide();
-	print_line(vformat("[PhysDbg] pos_y=%.4f vel_y=%.4f on_floor=%s",
-			get_global_position().y, get_velocity().y, is_on_floor() ? "YES" : "NO"));
+	const LocomotionFrame frame = _resolve_motion_state(vel);
+	_cached_frame_stance = frame.stance;
+	_cached_frame_motion = frame.motion;
+	_anim_driver.update(frame, dt);
+
+	_rotate_mesh(dt); // strafe_ratio/forward_ratio caching lines live inside here
 }
 
 // ── process — visuals only (smooth at any framerate) ─────────────────────────
@@ -542,8 +580,6 @@ void PlayerController::_on_process(double p_dt) {
 		_rotate_mesh(dt);
 	}
 	_update_anim(dt, vel);
-	print_line(vformat("[ScaleDbg] live StopL scale = %s",
-			_anim_tree->get("parameters/StanceMachine/Stand/StopL/Scale/scale")));
 }
 
 // ── gravity ───────────────────────────────────────────────────────────────────
@@ -649,7 +685,7 @@ void PlayerController::_rotate_mesh(float p_dt) {
 	const float body_yaw_deg = Math::rad_to_deg(_mesh_yaw);
 
 	const Vector3 vel = get_velocity();
-	const bool moving = (vel.x * vel.x + vel.z * vel.z) > 0.04f;
+	const bool moving = _has_move_input || (vel.x * vel.x + vel.z * vel.z) > 0.04f;
 
 	// NEW (Rotation Mode, reworked again): moving ALWAYS faces the camera
 	// now, regardless of rotation mode - "when running, face always
@@ -732,7 +768,16 @@ void PlayerController::_rotate_mesh(float p_dt) {
 		// here rather than touching that class, since this is the only
 		// place camera pitch feeds into a head/neck rotation.
 		const float head_yaw_deg = CLAMP(camera_diff_deg, -_head_look_max_deg, _head_look_max_deg);
+		// CHANGED BACK: the head bone owns pitch directly again (see the fix
+		// notes for _apply_head_look() above) - it no longer relies on the
+		// Look additive layer for pitch. Still calling set_look_pitch() below
+		// so LookSource keeps updating dynamically, in case the Look_*_Sweep
+		// clips carry useful spine/neck data beyond the head bone - harmless
+		// to keep even if it turns out those clips are head-only.
 		_look_ik->set_look(head_yaw_deg, -camera_pitch_deg);
+		_anim_driver.set_look_pitch(-camera_pitch_deg);
+
+
 
 		// NEW: additive leaning (ALS terminology). Independent of the
 		// set_look() call above - HeadLookFootIkModifier's spine-rotation
@@ -871,11 +916,37 @@ void PlayerController::_rotate_mesh(float p_dt) {
 		// all, since the twist needs to be CANCELED, not suppressed - resume
 		// bisecting _stop_pose_correction_deg's sign/magnitude from here.
 		const float stop_correction_y = (_stop_correction_timer > 0.0f) ? _stop_pose_correction_deg : 0.0f;
+		// CHANGED: lean (forward/back pitch + left/right roll) no longer goes
+		// through procedural spine-bone rotation - it's the real authored
+		// LeanPose_* blend space now, layered additively in the AnimationTree
+		// (see build_lean_blend_space()/AnimationDriver::set_lean()). Only the
+		// yaw look-follow + stop-twist correction stay on this bone-IK path -
+		// there's no authored equivalent for those in the real data.
 		_look_ik->set_spine_rotation(Vector3(
-											 (_current_forward_lean_deg * _current_lean_alpha) / kSpineChainBoneCount,
+											 0.0f,
 											 (_current_spine_look_deg + stop_correction_y) / kSpineChainBoneCount,
-											 (_current_lean_deg * _current_lean_alpha) / kSpineChainBoneCount),
+											 0.0f),
 				1.0f);
+
+		// NEW: feed the real Lean blend space - reuses strafe_ratio/
+		// forward_ratio computed just above (already clamped -1..1, exactly
+		// what the blend space's axes expect), and _current_lean_alpha as the
+		// gate (same Run/Sprint-only gating the bone rotation used to have).
+		// NEW: turn-rate contribution - step_deg (computed above, this frame's
+		// actual turn amount) divided by dt gives deg/sec. Combined with the
+		// existing strafe-based value rather than replacing it, so strafing
+		// and turning both still contribute when they happen together.
+		//
+		// VERIFY THE SIGN: turning right while running should lean the body
+		// right. If it leans the wrong way when you test this, negate
+		// turn_rate_deg_s below (Godot's Y-rotation sign convention can go
+		// either way depending on how _mesh_yaw/_yaw_deg_from_forward are
+		// defined in this project, and I don't have enough visibility into
+		// that specific convention to guarantee it from here).
+		const float turn_rate_deg_s = -step_deg / MAX(p_dt, 0.0001f);
+		const float turn_lean = CLAMP(turn_rate_deg_s / _turn_lean_reference_deg_s, -1.0f, 1.0f);
+		const float lean_lr = CLAMP(strafe_ratio * _lean_pose_scale + turn_lean * _turn_lean_scale, -1.0f, 1.0f);
+		_anim_driver.set_lean(lean_lr, forward_ratio * _lean_pose_scale, _current_lean_alpha);
 	}
 }
 
@@ -912,6 +983,16 @@ LocomotionFrame PlayerController::_resolve_motion_state(const Vector3 &p_vel) {
 	// anim_speed (the reference/authored side of the ratio) gets set per
 	// gait further down, once we know which one was actually chosen.
 	frame.speed = Math::sqrt(p_vel.x * p_vel.x + p_vel.z * p_vel.z);
+
+	// NEW: continuous gait blend for the nested WalkRun blend space (Stand
+	// only) - independent of the discrete _sprinting toggle below, which
+	// still governs which MotionState/clip set is picked. This ramps 0->1
+	// by ACTUAL speed between _walk_speed and _run_speed, so the nested
+	// blend space smoothly morphs WalkPose->Walk->RunPose->Run as you
+	// accelerate, matching real ALS's continuous gait blending instead of
+	// a hard cut between two states.
+	frame.blend_gait = CLAMP((frame.speed - _walk_speed) / MAX(_run_speed - _walk_speed, 0.01f), 0.0f, 1.0f);
+
 
 	// NEW: absolute highest priority - a ragdolling character shouldn't be
 	// considered for GetUp/Land/Mantle/etc while physics still owns the
@@ -954,7 +1035,7 @@ LocomotionFrame PlayerController::_resolve_motion_state(const Vector3 &p_vel) {
 		return frame;
 	}
 
-	const bool moving = (p_vel.x * p_vel.x + p_vel.z * p_vel.z) > 0.04f;
+	const bool moving = _has_move_input || (p_vel.x * p_vel.x + p_vel.z * p_vel.z) > 0.04f;
 
 	if (!moving) {
 		// FIX: TurnInPlace no longer sets _one_shot_active. Unlike
@@ -1024,8 +1105,41 @@ void PlayerController::_update_anim(float p_dt, const Vector3 &p_vel) {
 		_land_timer -= p_dt;
 	}
 	const LocomotionFrame frame = _resolve_motion_state(p_vel);
-	_anim_driver.update(frame);
-
+	_anim_driver.update(frame, p_dt);
+	if (_look_ik) {
+		const char *clip_name = nullptr;
+		switch (frame.motion) {
+			case MotionState::GET_UP:
+				clip_name = frame.get_up_from_back ? "ALS_CLF_GetUp_Back" : "ALS_CLF_GetUp_Front";
+				break;
+			case MotionState::LAND_ROLL:
+				clip_name = "ALS_N_LandRoll_F";
+				break;
+			case MotionState::IDLE: {
+				// NEW: Stop_L/Stop_R only actually apply for the brief
+				// window right after a moving->Idle transition - check
+				// which leaf is ACTUALLY active rather than assuming,
+				// since AnimationDriver's alternator picks L/R internally.
+				const StringName leaf = _anim_driver.get_current_stance_leaf();
+				if (leaf == StringName("Stand_StopL")) {
+					clip_name = "ALS_N_Stop_L_Down";
+				} else if (leaf == StringName("Stand_StopR")) {
+					clip_name = "ALS_N_Stop_R_Down";
+				}
+				break;
+			}
+			default:
+				break;
+		}
+		if (clip_name) {
+			const float t = _anim_driver.get_motion_elapsed();
+			const float lock_l = _als_curves.sample(clip_name, "FootLock_L", t, 0.0f);
+			const float lock_r = _als_curves.sample(clip_name, "FootLock_R", t, 0.0f);
+			_look_ik->set_curve_foot_lock(lock_l, lock_r);
+		} else {
+			_look_ik->set_curve_foot_lock(0.0f, 0.0f);
+		}
+	}
 	// NEW: clears once the TurnInPlace sub-machine's own internal
 	// AUTO-transition has actually carried it back to Idle - not
 	// something PlayerController drives, just observed.

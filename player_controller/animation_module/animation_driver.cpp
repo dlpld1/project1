@@ -61,60 +61,81 @@ bool AnimationDriver::_is_root_level(MotionState p_state) {
 }
 
 // ── one-time setup - every StringName/property path the class will ever
-// use is built HERE. NOTE: AnimationNodeStateMachine has no settable
-// "transition_request" property in Godot 4 (that was a 3.x pattern) - the
-// previous version of this file wrote to that path via _tree->set(), which
-// is a silent no-op on an unknown property. Every transition now goes
-// through a cached AnimationNodeStateMachinePlayback + travel() instead.
+// use is built HERE.
 void AnimationDriver::bind(AnimationTree *p_tree) {
 	_tree = p_tree;
 	if (!_tree) {
 		return;
 	}
 
-	_p_root_playback = StringName("parameters/playback");
-	_p_stance_playback = StringName("parameters/StanceMachine/playback");
+	// REWORKED: everything nests one level deeper under "Locomotion" now -
+	// build_final_root() wraps the state machine in a BlendTree so the
+	// Lean/Look additive layers can wrap its output. Every path below
+	// gained a "Locomotion/" segment right after "parameters/" as a direct
+	// result.
+	_p_root_playback = StringName("parameters/Locomotion/playback");
+	_p_stance_playback = StringName("parameters/Locomotion/StanceMachine/playback");
 
-	static const char *branch_names[2] = { "Stand", "Crouch" };
-	static const char *gait_names[2] = { "Walk", "Run" };
+	static const char *branch_prefix[2] = { "Stand", "Crouch" };
 	for (int s = 0; s < 2; s++) {
-		_p_motion_playback_path[s] = StringName(vformat("parameters/StanceMachine/%s/playback", branch_names[s]));
-		_p_turn_playback_path[s] = StringName(vformat("parameters/StanceMachine/%s/TurnInPlace/playback", branch_names[s]));
-		for (int g = 0; g < 2; g++) {
-			// FIX: Walk/Run are now wrapped in a BlendTree by
-			// wrap_with_time_scale() (see animation_tree_builder.cpp), so
-			// the actual BlendSpace2D lives one level deeper, under a
-			// sub-node named "Source" - without "/Source" here this path
-			// would point at nothing and blend_position would silently
-			// stop updating.
-			_p_blend_position[s][g] = StringName(vformat(
-					"parameters/StanceMachine/%s/%s/Source/blend_position",
-					branch_names[s], gait_names[g]));
+		_p_turn_playback_path[s] = StringName(vformat("parameters/Locomotion/StanceMachine/%s_TurnInPlace/playback", branch_prefix[s]));
+	}
+
+	// Nested WalkRun (Part 1) - now under "Locomotion/" too.
+	_p_stand_walkrun_dir = StringName("parameters/Locomotion/StanceMachine/Stand_WalkRun/Source/blend_position");
+	static const char *dir_names[6] = { "F", "B", "LF", "LB", "RF", "RB" };
+	for (int d = 0; d < 6; d++) {
+		_p_stand_walkrun_gait[d] = StringName(vformat(
+				"parameters/Locomotion/StanceMachine/Stand_WalkRun/Source/%s/blend_position", dir_names[d]));
+	}
+	_p_crouch_walk_dir = StringName("parameters/Locomotion/StanceMachine/Crouch_Walk/Source/blend_position");
+
+	_p_stand_walkrun_scale = StringName("parameters/Locomotion/StanceMachine/Stand_WalkRun/Scale/scale");
+	_p_stand_sprint_scale = StringName("parameters/Locomotion/StanceMachine/Stand_Sprint/Scale/scale");
+	_p_crouch_walk_scale = StringName("parameters/Locomotion/StanceMachine/Crouch_Walk/Scale/scale");
+
+	_p_mantle_low_playback_path = StringName("parameters/Locomotion/MantleLow/playback");
+	_p_getup_playback_path = StringName("parameters/Locomotion/GetUp/playback");
+	_p_jump_blend_position = StringName("parameters/Locomotion/Jump/blend_position");
+
+	_p_pivot_position = StringName("parameters/PivotSource/Source/blend_position");
+	// Fixed PlayRate=1.25, set once - never rewritten per-frame, same
+	// pattern as LookAdd's add_amount=1.0.
+	_tree->set(StringName("parameters/PivotSource/Scale/scale"), 1.25f);
+
+	_p_pivot_amount = StringName("parameters/PivotAdd/add_amount");
+	_last_pivot_position = Vector2();
+	_last_pivot_amount = -1.0f;
+	_tree->set(StringName("parameters/PivotDelta/sub_amount"), 1.0f);
+
+
+	// NEW: Lean/Look additive layers - these are SIBLINGS of "Locomotion"
+	// at the top level (see build_final_root()), so they do NOT get the
+	// "Locomotion/" prefix everything above just gained.
+	_p_lean_position = StringName("parameters/LeanSource/blend_position");
+	_p_lean_amount = StringName("parameters/LeanAdd/add_amount");
+	_p_look_pitch = StringName("parameters/LookSource/blend_position");
+	// Look is always fully applied (real ALS doesn't gate this) - written
+	// once here, never again.
+	_tree->set(StringName("parameters/LeanDelta/sub_amount"), 1.0f);
+	_tree->set(StringName("parameters/LookDelta/sub_amount"), 1.0f);
+	_tree->set(StringName("parameters/LookAdd/add_amount"), 1.0f);
+
+	for (uint8_t i = 0; i < 14; i++) {
+		const String base = motion_state_debug_name((MotionState)i);
+		if (_is_root_level((MotionState)i)) {
+			_sn_state_names[0][i] = StringName(base);
+			_sn_state_names[1][i] = StringName(base);
+		} else {
+			_sn_state_names[0][i] = StringName("Stand_" + base);
+			_sn_state_names[1][i] = StringName("Crouch_" + base);
 		}
 	}
+	// Part 1: WALK and RUN (Stand only) both resolve to the merged
+	// "Stand_WalkRun" state.
+	_sn_state_names[0][(uint8_t)MotionState::WALK] = StringName("Stand_WalkRun");
+	_sn_state_names[0][(uint8_t)MotionState::RUN] = StringName("Stand_WalkRun");
 
-	// NEW: stride/play-rate matching - see wrap_with_time_scale() in
-	// animation_tree_builder.cpp and LocomotionFrame::anim_speed. Only 4
-	// gaited leaves exist across both branches (Stand has Walk/Run/Sprint,
-	// Crouch has only Walk), so these are named explicitly rather than
-	// looped/arrayed like the paths above.
-	_p_stand_walk_scale = StringName("parameters/StanceMachine/Stand/Walk/Scale/scale");
-	_p_stand_run_scale = StringName("parameters/StanceMachine/Stand/Run/Scale/scale");
-	_p_stand_sprint_scale = StringName("parameters/StanceMachine/Stand/Sprint/Scale/scale");
-	_p_crouch_walk_scale = StringName("parameters/StanceMachine/Crouch/Walk/Scale/scale");
-	_p_mantle_low_playback_path = StringName("parameters/MantleLow/playback");
-	_p_getup_playback_path = StringName("parameters/GetUp/playback");
-	_p_jump_blend_position = StringName("parameters/Jump/blend_position");
-	// ^ vformat runs a handful of times here, ONCE, at bind() - not per frame.
-	// This is the only place in the whole driver that builds a path string.
-
-	// Bumped 13 -> 14 for MotionState::RAGDOLL.
-	for (uint8_t i = 0; i < 14; i++) {
-		_sn_state_names[i] = StringName(motion_state_debug_name((MotionState)i));
-	}
-
-	_sn_stand = StringName("Stand");
-	_sn_crouch = StringName("Crouch");
 	_sn_lh = StringName("LH");
 	_sn_rh = StringName("RH");
 	_sn_front = StringName("Front");
@@ -124,10 +145,9 @@ void AnimationDriver::bind(AnimationTree *p_tree) {
 	_sn_turn_bucket[2] = StringName("R90");
 	_sn_turn_bucket[3] = StringName("R180");
 
-	// NEW
-	_sn_sprint_start = StringName("SprintStart");
-	_sn_stop_l = StringName("StopL");
-	_sn_stop_r = StringName("StopR");
+	_sn_sprint_start = StringName("Stand_SprintStart");
+	_sn_stop_l = StringName("Stand_StopL");
+	_sn_stop_r = StringName("Stand_StopR");
 	_next_stop_is_right = false;
 
 	_first_update = true;
@@ -135,19 +155,19 @@ void AnimationDriver::bind(AnimationTree *p_tree) {
 	_last_motion = MotionState::IDLE;
 	_root_playback = Ref<AnimationNodeStateMachinePlayback>();
 	_stance_playback = Ref<AnimationNodeStateMachinePlayback>();
-	_motion_playback[0] = Ref<AnimationNodeStateMachinePlayback>();
-	_motion_playback[1] = Ref<AnimationNodeStateMachinePlayback>();
 	_turn_playback[0] = Ref<AnimationNodeStateMachinePlayback>();
 	_turn_playback[1] = Ref<AnimationNodeStateMachinePlayback>();
 	_mantle_low_playback = Ref<AnimationNodeStateMachinePlayback>();
 	_getup_playback = Ref<AnimationNodeStateMachinePlayback>();
 
-	for (int s = 0; s < 2; s++) {
-		for (int g = 0; g < 2; g++) {
-			_last_blend_position[s][g] = Vector2();
-		}
-	}
+	_last_stand_dir = Vector2();
+	_last_stand_gait = Vector2();
+	_last_crouch_dir = Vector2();
 	_has_last_jump_blend_position = false;
+
+	_last_lean_position = Vector2();
+	_last_lean_amount = -1.0f;
+	_last_look_pitch = 1e9f;
 }
 
 // small helper: true if a and b differ by more than a negligible amount -
@@ -159,95 +179,72 @@ static inline bool _blend_changed(const Vector2 &p_a, const Vector2 &p_b) {
 
 // lazily fetched, then cached forever - avoids a property-system lookup on
 // every is_current_motion() call during a one-shot
-const Ref<AnimationNodeStateMachinePlayback> &AnimationDriver::_playback_for(MotionState p_state, Stance p_stance) const {
+const Ref<AnimationNodeStateMachinePlayback> &AnimationDriver::_playback_for(MotionState p_state) const {
 	if (_is_root_level(p_state)) {
 		if (_root_playback.is_null()) {
 			_root_playback = _tree->get(_p_root_playback);
 		}
 		return _root_playback;
 	}
-	const int idx = stance_idx(p_stance);
-	if (_motion_playback[idx].is_null()) {
-		_motion_playback[idx] = _tree->get(_p_motion_playback_path[idx]);
+	// REWORKED: single unified playback now covers every non-root-level
+	// state regardless of stance - no more per-branch playback array.
+	if (_stance_playback.is_null()) {
+		_stance_playback = _tree->get(_p_stance_playback);
 	}
-	return _motion_playback[idx];
+	return _stance_playback;
 }
 
 // ── per-frame update ──────────────────────────────────────────────────────────
-void AnimationDriver::update(const LocomotionFrame &p_frame) {
+void AnimationDriver::update(const LocomotionFrame &p_frame, float p_dt) {
 	if (!_tree) {
 		return;
 	}
 
 	const bool stance_changed = (p_frame.stance != _last_stance) || _first_update;
 	const bool motion_changed = (p_frame.motion != _last_motion) || _first_update;
-	const MotionState prev_motion = _last_motion; // captured BEFORE motion_changed block below overwrites it
+	const MotionState prev_motion = _last_motion; // captured BEFORE we overwrite it below
 	const int s = stance_idx(p_frame.stance);
 
-	if (stance_changed) {
-		_last_stance = p_frame.stance;
-		if (_stance_playback.is_null()) {
-			_stance_playback = _tree->get(_p_stance_playback);
-		}
-		if (_stance_playback.is_valid()) {
-			_stance_playback->travel(p_frame.stance == Stance::CROUCHING ? _sn_crouch : _sn_stand);
-		}
-
-		// FIX (T-pose on crouch): the travel() above only switches which
-		// nested motion sub-machine is ACTIVE (Stand's vs Crouch's) - it
-		// does not tell that sub-machine's own internal playback which
-		// leaf to be on. That normally happens in the motion_changed
-		// block below, via _motion_playback[s]->travel(name) - but that
-		// block only runs when the ABSTRACT MotionState changes. Going
-		// straight from Standing-Idle to Crouching-Idle never changes
-		// MotionState (IDLE -> IDLE), so motion_changed is false and the
-		// newly-entered Crouch sub-machine's playback was never explicitly
-		// traveled at all - Godot leaves a state machine with no active
-		// state in its bind pose, which is exactly the T-pose reported.
-		// Only needed for stance-scoped leaves (root-level states like
-		// Jump/Fall aren't duplicated per stance, so there's nothing to
-		// resync there), and only when motion ISN'T also changing this
-		// tick - if it is, the motion_changed block below already travels
-		// this exact same playback to this exact same target; doing it
-		// twice would just restart the clip redundantly.
-		if (!_is_root_level(p_frame.motion) && !motion_changed) {
-			if (_motion_playback[s].is_null()) {
-				_motion_playback[s] = _tree->get(_p_motion_playback_path[s]);
-			}
-			if (_motion_playback[s].is_valid()) {
-				_motion_playback[s]->travel(_sn_state_names[(uint8_t)p_frame.motion]);
-			}
-		}
-	}
+	_last_stance = p_frame.stance;
+	_last_motion = p_frame.motion;
 
 	if (motion_changed) {
-		_last_motion = p_frame.motion;
-		StringName name = _sn_state_names[(uint8_t)p_frame.motion];
+		_motion_elapsed = 0.0f;
+	} else {
+		_motion_elapsed += p_dt; 
+	}
 
-		// NEW: redirect to the previously-unused SprintStart/StopL/StopR
-		// leaves for specific transitions - see build_stand_motion() in
+	// REWORKED: this used to be TWO separate actions - travel the outer
+	// machine to "Stand"/"Crouch", then (only if motion DIDN'T also change
+	// this tick) separately resync the newly-active inner sub-machine to
+	// the current motion, since Godot leaves a freshly-entered nested
+	// machine with no active state in its bind pose otherwise (the old
+	// "T-pose on crouch toggle" bug). Flattened, there is no separate inner
+	// sub-machine anymore - a stance change and a motion change both just
+	// mean "travel the ONE flat machine to the correctly-prefixed name for
+	// the current motion," so they collapse into a single action. Whenever
+	// EITHER changes, we travel once; if motion picks one of the special
+	// redirect leaves (SprintStart/StopL/StopR) below, that overrides the
+	// plain state name before the actual travel() call.
+	if ((stance_changed || motion_changed) && !_is_root_level(p_frame.motion)) {
+		StringName name = _sn_state_names[s][(uint8_t)p_frame.motion];
+
+		// Redirect to the previously-unused SprintStart/StopL/StopR leaves
+		// for specific transitions - see build_stance_machine() in
 		// animation_tree_builder.cpp for how these are wired in.
 		// PlayerController/LocomotionFrame are never told about this; as
 		// far as they know they just requested WALK/RUN/SPRINT/IDLE like
-		// always - the extra windup/foot-plant beat is purely a
-		// presentation detail owned entirely by this class, matching the
-		// existing "driver decides HOW, not WHAT" split. Stand-branch only
-		// (p_frame.stance == STANDING) - no matching CLF_* clips exist for
-		// either of these.
+		// always. Stand-branch only - no matching CLF_* clips exist for
+		// either of these. Only applies when MOTION actually changed (a
+		// pure stance change with the same motion, e.g. toggling crouch
+		// while already Idle, should never redirect through a Stop/Sprint
+		// windup clip).
 		const bool stand_branch = p_frame.stance == Stance::STANDING;
-		if (stand_branch && p_frame.motion == MotionState::SPRINT &&
+		if (motion_changed && stand_branch && p_frame.motion == MotionState::SPRINT &&
 				(prev_motion == MotionState::WALK || prev_motion == MotionState::RUN)) {
-			// Only when accelerating INTO sprint from an existing gait -
-			// there's a run to push off from. Cold-starting sprint from
-			// Idle (or anything else) skips the windup and goes straight
-			// to the Sprint loop, same as before this change.
 			name = _sn_sprint_start;
-		} else if (stand_branch && p_frame.motion == MotionState::IDLE &&
+		} else if (motion_changed && stand_branch && p_frame.motion == MotionState::IDLE &&
 				(prev_motion == MotionState::WALK || prev_motion == MotionState::RUN || prev_motion == MotionState::SPRINT)) {
-			// Decelerating straight to a stop from any gait - alternate
-			// feet the same way PlayerController alternates mantle hands,
-			// just tracked locally since LocomotionFrame has no field for
-			// it (nothing outside this class needs to know which foot).
 			name = _next_stop_is_right ? _sn_stop_r : _sn_stop_l;
 			_next_stop_is_right = !_next_stop_is_right;
 		}
@@ -256,33 +253,54 @@ void AnimationDriver::update(const LocomotionFrame &p_frame) {
 				name, p_frame.stance == Stance::CROUCHING ? "Crouch" : "Stand",
 				p_frame.blend_direction));
 
-		if (_is_root_level(p_frame.motion)) {
-			if (_root_playback.is_null()) {
-				_root_playback = _tree->get(_p_root_playback);
+		if (_stance_playback.is_null()) {
+			_stance_playback = _tree->get(_p_stance_playback);
+		}
+		if (_stance_playback.is_valid()) {
+			_stance_playback->travel(name);
+		}
+	} else if (motion_changed && _is_root_level(p_frame.motion)) {
+		// Root-level states (Jump/Fall/Mantle/GetUp/Ragdoll) - completely
+		// unaffected by the flattening, same as before.
+		const StringName &name = _sn_state_names[s][(uint8_t)p_frame.motion];
+
+		print_line(vformat("[AnimationDriver] motion -> %s (stance=%s) blend=%s",
+				name, p_frame.stance == Stance::CROUCHING ? "Crouch" : "Stand",
+				p_frame.blend_direction));
+
+		if (_root_playback.is_null()) {
+			_root_playback = _tree->get(_p_root_playback);
+		}
+		if (_root_playback.is_valid()) {
+			_root_playback->travel(name);
+		}
+	}
+
+
+		if (p_frame.motion == MotionState::WALK || p_frame.motion == MotionState::RUN) {
+		if (s == 0) {
+			if (_blend_changed(_last_stand_dir, p_frame.blend_direction)) {
+				_last_stand_dir = p_frame.blend_direction;
+				_tree->set(_p_stand_walkrun_dir, p_frame.blend_direction);
 			}
-			if (_root_playback.is_valid()) {
-				_root_playback->travel(name);
+			const Vector2 gait_stride(p_frame.blend_gait, 1.0f);
+			if (_blend_changed(_last_stand_gait, gait_stride)) {
+				_last_stand_gait = gait_stride;
+				for (int d = 0; d < 6; d++) {
+					_tree->set(_p_stand_walkrun_gait[d], gait_stride);
+				}
 			}
 		} else {
-			if (_motion_playback[s].is_null()) {
-				_motion_playback[s] = _tree->get(_p_motion_playback_path[s]);
-			}
-			if (_motion_playback[s].is_valid()) {
-				_motion_playback[s]->travel(name);
+			if (_blend_changed(_last_crouch_dir, p_frame.blend_direction)) {
+				_last_crouch_dir = p_frame.blend_direction;
+				_tree->set(_p_crouch_walk_dir, p_frame.blend_direction);
 			}
 		}
 	}
 
-	if (p_frame.motion == MotionState::WALK || p_frame.motion == MotionState::RUN) {
-		const int g = p_frame.motion == MotionState::RUN ? 1 : 0;
-		if (_blend_changed(_last_blend_position[s][g], p_frame.blend_direction)) {
-			_last_blend_position[s][g] = p_frame.blend_direction;
-			_tree->set(_p_blend_position[s][g], p_frame.blend_direction);
-		}
-	}
 
-	// NEW: directional Jump blend space - fed the same way as Walk/Run,
-	// same epsilon-skip applies.
+
+
 	if (p_frame.motion == MotionState::JUMP) {
 		if (!_has_last_jump_blend_position || _blend_changed(_last_jump_blend_position, p_frame.blend_direction)) {
 			_last_jump_blend_position = p_frame.blend_direction;
@@ -319,28 +337,13 @@ void AnimationDriver::update(const LocomotionFrame &p_frame) {
 		}
 	}
 
-	// NOTE: RAGDOLL is intentionally handled by nothing beyond the generic
-	// motion_changed travel() above - it has no blend space, no sub-hub, and
-	// (unlike MANTLE_LOW/GET_UP) no leaf variant to pick. The actual pose
-	// while ragdolling comes from RagdollController driving Skeleton3D's
-	// physical bones directly, not from this tree. Parking the state machine
-	// here just keeps is_current_motion(RAGDOLL) truthful and stops the tree
-	// from re-blending a locomotion state underneath the physical bones.
-
-	// NEW: stride/play-rate matching (see wrap_with_time_scale() in
-	// animation_tree_builder.cpp and LocomotionFrame::anim_speed/speed).
-	// Runs every call, NOT gated by motion_changed - unlike travel(), which
-	// only needs to fire once per transition, play rate has to track
-	// actual speed continuously for as long as a gait keeps running.
-	// Clamped to a sane range so a stray zero/huge anim_speed can't send
-	// playback to a standstill or a blur.
 	if (p_frame.anim_speed > 0.01f) {
 		StringName scale_path;
 		if (p_frame.stance == Stance::STANDING) {
-			if (p_frame.motion == MotionState::WALK) {
-				scale_path = _p_stand_walk_scale;
-			} else if (p_frame.motion == MotionState::RUN) {
-				scale_path = _p_stand_run_scale;
+			// REWORKED: Stand_Walk/Stand_Run merged into one state, so
+			// both motions now share _p_stand_walkrun_scale.
+			if (p_frame.motion == MotionState::WALK || p_frame.motion == MotionState::RUN) {
+				scale_path = _p_stand_walkrun_scale;
 			} else if (p_frame.motion == MotionState::SPRINT) {
 				scale_path = _p_stand_sprint_scale;
 			}
@@ -353,6 +356,7 @@ void AnimationDriver::update(const LocomotionFrame &p_frame) {
 		}
 	}
 
+
 	_first_update = false;
 }
 
@@ -360,11 +364,11 @@ bool AnimationDriver::is_current_motion(MotionState p_state) const {
 	if (!_tree) {
 		return false;
 	}
-	const Ref<AnimationNodeStateMachinePlayback> &pb = _playback_for(p_state, _last_stance);
+	const Ref<AnimationNodeStateMachinePlayback> &pb = _playback_for(p_state);
 	if (pb.is_null()) {
 		return false;
 	}
-	return pb->get_current_node() == _sn_state_names[(uint8_t)p_state];
+	return pb->get_current_node() == _sn_state_names[stance_idx(_last_stance)][(uint8_t)p_state];
 }
 
 Vector3 AnimationDriver::consume_root_motion_position() const {
@@ -373,4 +377,49 @@ Vector3 AnimationDriver::consume_root_motion_position() const {
 
 Quaternion AnimationDriver::consume_root_motion_rotation() const {
 	return _tree ? _tree->get_root_motion_rotation() : Quaternion();
+}
+// NEW: Lean additive layer - called separately from
+// PlayerController::_rotate_mesh(), not from update() (lean is computed
+// there each frame, independent of LocomotionFrame).
+void AnimationDriver::set_lean(float p_lr, float p_fb, float p_alpha) {
+	if (!_tree) {
+		return;
+	}
+	const Vector2 pos(CLAMP(p_lr, -1.0f, 1.0f), CLAMP(p_fb, -1.0f, 1.0f));
+	if (_blend_changed(_last_lean_position, pos)) {
+		_last_lean_position = pos;
+		_tree->set(_p_lean_position, pos);
+	}
+	if (Math::abs(_last_lean_amount - p_alpha) > 0.001f) {
+		_last_lean_amount = p_alpha;
+		_tree->set(_p_lean_amount, p_alpha);
+	}
+}
+
+// NEW: Look additive layer (pitch only - see build_look_blend_space()).
+void AnimationDriver::set_look_pitch(float p_pitch_deg) {
+	if (!_tree) {
+		return;
+	}
+	const float clamped = CLAMP(p_pitch_deg, -90.0f, 90.0f);
+	if (Math::abs(_last_look_pitch - clamped) > 0.05f) {
+		_last_look_pitch = clamped;
+		_tree->set(_p_look_pitch, clamped);
+	}
+}
+
+void AnimationDriver::set_pivot(const Vector2 &p_dir, float p_amount) {
+	if (!_tree) {
+		return;
+	}
+	const Vector2 dir(CLAMP(p_dir.x, -1.0f, 1.0f), CLAMP(p_dir.y, -1.0f, 1.0f));
+	if (_blend_changed(_last_pivot_position, dir)) {
+		_last_pivot_position = dir;
+		_tree->set(_p_pivot_position, dir);
+	}
+	const float amount = CLAMP(p_amount, 0.0f, 1.0f);
+	if (Math::abs(_last_pivot_amount - amount) > 0.001f) {
+		_last_pivot_amount = amount;
+		_tree->set(_p_pivot_amount, amount);
+	}
 }

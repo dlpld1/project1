@@ -63,6 +63,14 @@ struct LocomotionFrame {
 	// BlendSpace2D is active for Walk/Run - no further transform needed there.
 	Vector2 blend_direction;
 
+	// NEW: continuous 0..1 gait blend for the nested WalkRun blend space
+	// (Stand only) - 0 at/below _walk_speed, 1 at/above _run_speed, ramping
+	// smoothly between. Independent of the discrete _sprinting toggle,
+	// which still governs which MotionState/clip set gets picked - see
+	// PlayerController::_resolve_motion_state().
+	float blend_gait = 0.0f;
+
+
 	// NEW: stride/play-rate matching (see wrap_with_time_scale() in
 	// animation_tree_builder.cpp). anim_speed is whatever speed the active
 	// clip/blend-space was actually authored/mocapped at - PlayerController
