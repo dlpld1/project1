@@ -1,0 +1,5 @@
+Import("env")
+
+env_player_controller = env.Clone()
+env_player_controller.add_source_files(env.modules_sources, "*.cpp")
+env_player_controller.add_source_files(env.modules_sources, "animation_module/*.cpp")
