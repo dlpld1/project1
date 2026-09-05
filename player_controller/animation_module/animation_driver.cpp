@@ -7,6 +7,31 @@ static inline int stance_idx(Stance p_s) {
 	return p_s == Stance::CROUCHING ? 1 : 0;
 }
 
+// Real ALS stride-blend curves, verified via UAssetAPI against
+// StrideBlend_N_Walk.uasset / StrideBlend_N_Run.uasset. X is normalized
+// 0..1 (current speed / that gait's max speed), Y is the stride blend
+// weight fed into the nested WalkRun blend space's Y axis.
+static Ref<Curve> build_stride_curve_walk() {
+	Ref<Curve> c;
+	c.instantiate();
+	c->add_point(Vector2(0.0f, 0.2f));
+	c->add_point(Vector2(0.3887f, 0.55f)); // 58.3/150.0
+	int last = c->add_point(Vector2(1.0f, 1.0f));
+	c->set_point_left_mode(last, Curve::TANGENT_LINEAR);
+	return c;
+}
+
+static Ref<Curve> build_stride_curve_run() {
+	Ref<Curve> c;
+	c.instantiate();
+	c->add_point(Vector2(0.0f, 0.2f));
+	c->add_point(Vector2(0.4769f, 0.45f)); // 166.9/350.0
+	int last = c->add_point(Vector2(1.0f, 1.0f));
+	c->set_point_left_mode(last, Curve::TANGENT_LINEAR);
+	return c;
+}
+
+
 const char *AnimationDriver::motion_state_debug_name(MotionState p_state) {
 	switch (p_state) {
 		case MotionState::IDLE:
@@ -150,6 +175,10 @@ void AnimationDriver::bind(AnimationTree *p_tree) {
 	_sn_stop_r = StringName("Stand_StopR");
 	_next_stop_is_right = false;
 
+	_stride_curve_walk = build_stride_curve_walk();
+	_stride_curve_run = build_stride_curve_run();
+
+
 	_first_update = true;
 	_last_stance = Stance::STANDING;
 	_last_motion = MotionState::IDLE;
@@ -283,7 +312,16 @@ void AnimationDriver::update(const LocomotionFrame &p_frame, float p_dt) {
 				_last_stand_dir = p_frame.blend_direction;
 				_tree->set(_p_stand_walkrun_dir, p_frame.blend_direction);
 			}
-			const Vector2 gait_stride(p_frame.blend_gait, 1.0f);
+			// Real ALS stride curves (verified via UAssetAPI) - normalized
+			// speed-within-gait drives each curve, blended by the same
+			// continuous gait ratio driving the X axis.
+			const float walk_ratio = CLAMP(p_frame.speed / MAX(_walk_speed, 0.01f), 0.0f, 1.0f);
+			const float run_ratio = CLAMP(p_frame.speed / MAX(_run_speed, 0.01f), 0.0f, 1.0f);
+			const float stride_walk = _stride_curve_walk->sample_baked(walk_ratio);
+			const float stride_run = _stride_curve_run->sample_baked(run_ratio);
+			const float stride = Math::lerp(stride_walk, stride_run, p_frame.blend_gait);
+			const Vector2 gait_stride(p_frame.blend_gait, stride);
+
 			if (_blend_changed(_last_stand_gait, gait_stride)) {
 				_last_stand_gait = gait_stride;
 				for (int d = 0; d < 6; d++) {

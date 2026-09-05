@@ -73,6 +73,11 @@ public:
 	// on its own.
 	bool is_current_motion(MotionState p_state) const;
 
+	void set_gait_speeds(float p_walk, float p_run) {
+		_walk_speed = p_walk;
+		_run_speed = p_run;
+	}
+
 	// Root motion for the CURRENT frame, already advanced by the tree this
 	// tick. Call once per physics frame after the tree has run.
 	Vector3 consume_root_motion_position() const;
@@ -96,6 +101,8 @@ public:
 
 
 
+
+
 private:
 	AnimationTree *_tree = nullptr;
 	float _motion_elapsed = 0.0f;
@@ -110,6 +117,10 @@ private:
 	StringName _p_lean_position;
 	StringName _p_lean_amount;
 	StringName _p_look_pitch;
+
+	float _walk_speed = 1.65f;
+	float _run_speed = 3.5f;
+
 
 
 	StringName _p_root_playback;
@@ -141,6 +152,9 @@ private:
 	// but more "laggy-feeling" response, higher = snappier but more pop.
 	float _dir_blend_smoothing = 6.0f;
 	float _gait_blend_smoothing = 6.0f;
+
+	Ref<Curve> _stride_curve_walk;
+	Ref<Curve> _stride_curve_run;
 
 
 	// ── every state-name Variant, pre-hashed once ─────────────────────────────

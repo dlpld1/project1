@@ -222,6 +222,7 @@ void PlayerController::_on_ready() {
 
 		_anim_tree->set_active(true);
 		_anim_driver.bind(_anim_tree);
+		_anim_driver.set_gait_speeds(_walk_speed, _run_speed);
 	}
 
 	if (!_mantle_forward_path.is_empty()) {

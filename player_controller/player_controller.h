@@ -44,8 +44,8 @@ public:
 private:
 	 AlsCurveData _als_curves;
 	// ── tunables ─────────────────────────────────────────────────────────────
-	float _walk_speed = 5.0f;
-	float _sprint_speed = 9.0f;
+	float _walk_speed = 1.65f;
+	float _sprint_speed = 6.0f;
 	// NEW: separate speed for the RUN state - previously RUN reused
 	// _sprint_speed (since RUN only ever triggered as the "sprint but
 	// off-axis" fallback), which meant the Run clip - authored for a
@@ -53,7 +53,7 @@ private:
 	// sprint speed, i.e. visible foot sliding on top of the classification
 	// bug fixed in _resolve_motion_state. Default sits between walk and
 	// sprint; tune to whatever your Run clip was actually authored for.
-	float _run_speed = 7.0f;
+	float _run_speed = 3.5f;
 	float _crouch_speed = 2.5f;
 
 	// NEW: whether a movement key was actually pressed THIS tick - cached
@@ -103,9 +103,9 @@ private:
 	// character's real speed drifts from these (a speed buff, a slope,
 	// sprint acceleration ramping up, etc). If you don't know your clips'
 	// authored speed, leave these alone.
-	float _walk_anim_speed = 2.6044f; // was 5.0f
-	float _run_anim_speed = 3.6461f; // was 7.0f
-	float _sprint_anim_speed = 4.6879f; // was 9.0f
+	float _walk_anim_speed = 1.65f; // = _walk_speed
+	float _run_anim_speed = 3.5f; // = _run_speed
+	float _sprint_anim_speed = 6.0f; // ALS's real SprintSpeed (600cm/s), NOT _sprint_speed (9.0)
 	float _crouch_anim_speed = 1.3022f; // was 2.5f
 
 	// NEW: see the RotationMode enum comment above.
