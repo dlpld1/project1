@@ -77,7 +77,6 @@ void PlayerController::_bind_methods() {
 	BF(lean_alpha_in_speed_strafe, 1, 40)
 	BF(lean_alpha_in_speed_backward, 1, 40)
 	BF(lean_alpha_out_speed, 0.2, 10)
-	
 
 	ADD_GROUP("Mantle", "");
 	BF(mantle_min_height, 0.1, 2)
@@ -163,7 +162,7 @@ void PlayerController::_on_ready() {
 			!_mesh_path.is_empty()
 					? get_node_or_null(_mesh_path)
 					: get_node_or_null(NodePath("CharacterMesh")));
-	
+
 	if (!_anim_player_path.is_empty()) {
 		_anim = Object::cast_to<AnimationPlayer>(
 				get_node_or_null(_anim_player_path));
@@ -240,27 +239,11 @@ void PlayerController::_on_ready() {
 		// else keeps working without this node present
 		print_line("PlayerController: Look Ik Path not set or invalid - head look and foot IK will be disabled.");
 	}
-	// LEFT DISABLED: same as root_motion_track above - re-enabling foot IK
-	// is what reintroduced the forward-lean bug in testing. Suspect the
-	// two-bone IK solve is fighting the animated hip/leg pose on this rig.
-	// Re-enable once diagnosed.
-	if (_look_ik) {
-		_look_ik->set_foot_ik_enabled(true);
-		_look_ik->set_self_rid(get_rid());
-		_look_ik->set_ground_collision_mask(2);
-		_look_ik->set_max_foot_correction(0.25f); // was 0.2 - raised so normal gait bob doesn't clip
-		_look_ik->set_foot_offset_smoothing(10.0f);
-		_look_ik->set_foot_ray_length(1.0f);
-	}
-	// NEW: same "enhancement, not a hard requirement" treatment as _look_ik -
-	// request_ragdoll() just no-ops (see below) if this never resolves.
-	if (!_ragdoll_path.is_empty()) {
-		_ragdoll = Object::cast_to<RagdollController>(get_node_or_null(_ragdoll_path));
-	}
-	if (!_ragdoll) {
-		print_line("PlayerController: Ragdoll Path not set or invalid - request_ragdoll() will be a no-op.");
-	}
-
+	// Capsule setup moved ABOVE the _look_ik block - the IK distances below
+	// now derive from _stand_col_height instead of being hardcoded, so they
+	// stay correct if the capsule's height ever changes (matches real ALS's
+	// own pattern of deriving distances from GetScaledCapsuleHalfHeight()
+	// rather than hardcoding them - see the foot-IK glitching discussion).
 	_col = Object::cast_to<CollisionShape3D>(
 			get_node_or_null(NodePath("CollisionShape3D")));
 	if (_col) {
@@ -273,6 +256,37 @@ void PlayerController::_on_ready() {
 		}
 	}
 
+	// LEFT DISABLED: same as root_motion_track above - re-enabling foot IK
+	// is what reintroduced the forward-lean bug in testing. Suspect the
+	// two-bone IK solve is fighting the animated hip/leg pose on this rig.
+	// Re-enable once diagnosed.
+	if (_look_ik) {
+		_look_ik->set_foot_ik_enabled(true);
+		_look_ik->set_self_rid(get_rid());
+		_look_ik->set_ground_collision_mask(2);
+		// CHANGED: these were hardcoded absolute meters (0.25/1.0), tuned
+		// implicitly against whatever capsule height happened to be
+		// authored at the time - rescaling the character later would leave
+		// these silently wrong (too short a ray, too tight a correction
+		// clamp), which is exactly the kind of thing that causes feet to
+		// glitch through the ground. Expressed as ratios of the capsule's
+		// ACTUAL height instead, computed to reproduce your current tuned
+		// feel exactly at today's height (1.9826609), but staying correct
+		// automatically if that height ever changes.
+		const float ratio_max_correction = 0.25f / 1.9826609f;
+		const float ratio_ray_length = 1.0f / 1.9826609f;
+		_look_ik->set_max_foot_correction(ratio_max_correction * _stand_col_height);
+		_look_ik->set_foot_offset_smoothing(10.0f);
+		_look_ik->set_foot_ray_length(ratio_ray_length * _stand_col_height);
+	}
+	// NEW: same "enhancement, not a hard requirement" treatment as _look_ik -
+	// request_ragdoll() just no-ops (see below) if this never resolves.
+	if (!_ragdoll_path.is_empty()) {
+		_ragdoll = Object::cast_to<RagdollController>(get_node_or_null(_ragdoll_path));
+	}
+	if (!_ragdoll) {
+		print_line("PlayerController: Ragdoll Path not set or invalid - request_ragdoll() will be a no-op.");
+	}
 	_anim_tree->set("parameters/StanceMachine/Stand_StopL/Scale/scale", 1.5f);
 	_anim_tree->set("parameters/StanceMachine/Stand_StopR/Scale/scale", 1.5f);
 	_als_curves.load("res://animation_data/als_all_curves.json");
@@ -406,7 +420,6 @@ void PlayerController::request_ragdoll(bool p_enable, float p_blend_time) {
 void PlayerController::_on_physics_process(double p_dt) {
 	const float dt = (float)p_dt;
 
-
 	// NEW: while RagdollController owns the skeleton (ACTIVE or mid
 	// BLEND_OUT), normal movement is fully suspended - the capsule just
 	// holds still where it was when ragdoll started. Repositioning the
@@ -433,8 +446,6 @@ void PlayerController::_on_physics_process(double p_dt) {
 		}
 		return;
 	}
-
-	
 
 	InputFrame f = _sample_input(Input::get_singleton());
 	// NEW: cached once per tick, before anything below reads it - see the
@@ -533,8 +544,6 @@ void PlayerController::_on_physics_process(double p_dt) {
 			}
 		}
 	}
-
-
 
 	// Same forward-dominance test as _resolve_motion_state's Sprint/Run
 	// classification (mirrored here on raw input rather than
@@ -636,7 +645,9 @@ void PlayerController::_move_horizontal(float p_dt, const Vector3 &p_wish,
 	float decel = _on_ground ? _deceleration : _air_deceleration;
 
 	if (p_wish.length_squared() > 0.001f) {
-		r_vel = r_vel.lerp(p_wish * p_speed, MIN(accel * p_dt, 1.0f));
+		if (p_wish.length_squared() > 0.001f) {
+			r_vel = r_vel.move_toward(p_wish * p_speed, accel * p_dt);
+		}
 	} else {
 		// NEW: speed-aware stopping - a flat decel meant sprint and walk
 		// both braked at the SAME rate, just covering more distance at
@@ -707,7 +718,7 @@ void PlayerController::_rotate_mesh(float p_dt) {
 	bool have_target = true;
 	float target_yaw_deg = camera_yaw_deg;
 
-// REWORKED: LOOKING_DIRECTION used to track the camera continuously
+	// REWORKED: LOOKING_DIRECTION used to track the camera continuously
 	// even at idle - correct for MOVING (that part's unchanged below), but
 	// at idle it meant the entire body (hips included) physically spun in
 	// place every time the camera moved, with nothing but a static Idle
@@ -777,8 +788,6 @@ void PlayerController::_rotate_mesh(float p_dt) {
 		// to keep even if it turns out those clips are head-only.
 		_look_ik->set_look(head_yaw_deg, -camera_pitch_deg);
 		_anim_driver.set_look_pitch(-camera_pitch_deg);
-
-
 
 		// NEW: additive leaning (ALS terminology). Independent of the
 		// set_look() call above - HeadLookFootIkModifier's spine-rotation
@@ -993,7 +1002,6 @@ LocomotionFrame PlayerController::_resolve_motion_state(const Vector3 &p_vel) {
 	// accelerate, matching real ALS's continuous gait blending instead of
 	// a hard cut between two states.
 	frame.blend_gait = CLAMP((frame.speed - _walk_speed) / MAX(_run_speed - _walk_speed, 0.01f), 0.0f, 1.0f);
-
 
 	// NEW: absolute highest priority - a ragdolling character shouldn't be
 	// considered for GetUp/Land/Mantle/etc while physics still owns the
