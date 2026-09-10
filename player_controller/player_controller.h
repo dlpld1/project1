@@ -1,14 +1,14 @@
 #pragma once
 
+#include "animation_module/als_curve_data.h"
 #include "animation_module/animation_driver.h"
+#include "animation_module/climb_controller.h"
+#include "animation_module/dodge_roll_controller.h"
 #include "animation_module/locomotion_types.h"
 #include "animation_module/ragdoll_controller.h"
-#include "head_look_foot_ik_modifier.h"
-#include "animation_module/dodge_roll_controller.h"
-#include "animation_module/climb_controller.h"
 #include "animation_module/swim_controller.h"
 #include "animation_module/weapon_aim_ik.h"
-   #include "animation_module/als_curve_data.h"
+#include "head_look_foot_ik_modifier.h"
 
 #include "core/input/input.h"
 #include "core/object/class_db.h"
@@ -42,10 +42,36 @@ public:
 	};
 
 private:
-	 AlsCurveData _als_curves;
+	// NEW: one keyframe of ALS's ground-movement curves (MaxAcceleration /
+	// BrakingDeceleration), keyed by "MappedSpeed" (0=idle,1=walk,2=run,
+	// 3=sprint). `step` mirrors Unreal's RCIM_Constant interp mode: hold
+	// this key's value flat until the next key's time, then jump - instead
+	// of lerping toward it. See ACCEL_CURVE/DECEL_CURVE and
+	// _eval_movement_curve below.
+	struct CurveKey {
+		float time;
+		float value;
+		bool step;
+	};
+	// NEW: rotation-rate curves use cubic Hermite interpolation with real
+	// tangent data (verified: all keys in NormalRotation.uasset are
+	// RCIM_Cubic, unlike the movement curves above which are linear/step) -
+	// a different struct because it needs both tangents, not a bool step
+	// flag.
+	struct RotCurveKey {
+		float time;
+		float value;
+		float arrive_tangent;
+		float leave_tangent;
+	};
+
+	AlsCurveData _als_curves;
 	// ── tunables ─────────────────────────────────────────────────────────────
-	float _walk_speed = 1.65f;
-	float _sprint_speed = 6.0f;
+	// Matched to the Unreal ALS project's MovementModelTable ("Normal" row,
+	// Standing stance), parsed from the DataTable's raw floats: Walk=175,
+	// Run=375, Sprint=650 (Unreal units are cm/s, so /100 for m/s here).
+	float _walk_speed = 1.75f; // ALS Standing Walk = 175 cm/s
+	float _sprint_speed = 6.5f; // ALS Standing Sprint = 650 cm/s
 	// NEW: separate speed for the RUN state - previously RUN reused
 	// _sprint_speed (since RUN only ever triggered as the "sprint but
 	// off-axis" fallback), which meant the Run clip - authored for a
@@ -53,8 +79,11 @@ private:
 	// sprint speed, i.e. visible foot sliding on top of the classification
 	// bug fixed in _resolve_motion_state. Default sits between walk and
 	// sprint; tune to whatever your Run clip was actually authored for.
-	float _run_speed = 3.5f;
-	float _crouch_speed = 2.5f;
+	float _run_speed = 3.75f; // ALS Standing Run = 375 cm/s
+	// ALS has no crouched Sprint (disabled while crouched); this single
+	// crouch speed matches ALS's Crouching "Run" gait (200 cm/s), which is
+	// the speed you get holding full forward input while crouched.
+	float _crouch_speed = 2.0f; // ALS Crouching Run = 200 cm/s
 
 	// NEW: whether a movement key was actually pressed THIS tick - cached
 	// once, read by both _resolve_motion_state() and _rotate_mesh() so
@@ -74,10 +103,9 @@ private:
 	float _turn_lean_scale = 0.6f;
 	float _turn_lean_reference_deg_s = 180.0f;
 
-
 	enum class PivotPhase : uint8_t { NONE,
-	FIRST,
-	SECOND };
+		FIRST,
+		SECOND };
 	PivotPhase _pivot_phase = PivotPhase::NONE;
 	float _pivot_phase_timer = 0.0f;
 	float _pivot_first_duration = 0.2f;
@@ -89,10 +117,6 @@ private:
 	float _cached_strafe_ratio = 0.0f;
 	float _cached_forward_ratio = 0.0f;
 
-
-
-
-
 	// NEW: stride/play-rate matching (see LocomotionFrame::anim_speed and
 	// wrap_with_time_scale() in animation_tree_builder.cpp). This is
 	// "whatever speed the actual clip was mocapped/authored at" - NOT
@@ -103,27 +127,76 @@ private:
 	// character's real speed drifts from these (a speed buff, a slope,
 	// sprint acceleration ramping up, etc). If you don't know your clips'
 	// authored speed, leave these alone.
-	float _walk_anim_speed = 1.65f; // = _walk_speed
-	float _run_anim_speed = 3.5f; // = _run_speed
-	float _sprint_anim_speed = 6.0f; // ALS's real SprintSpeed (600cm/s), NOT _sprint_speed (9.0)
-	float _crouch_anim_speed = 1.3022f; // was 2.5f
+	float _walk_anim_speed = 1.75f; // = _walk_speed (ALS Walk = 175 cm/s)
+	float _run_anim_speed = 3.75f; // = _run_speed (ALS Run = 375 cm/s)
+	float _sprint_anim_speed = 6.5f; // ALS's real SprintSpeed (650 cm/s, per MovementModelTable's "Normal" row - not the Sluggish row's 600), matches _sprint_speed
+	// Crouch clip's authored/mocap speed isn't in ALS's move-speed table
+	// (that's baked into the clip's own root motion), so this keeps the
+	// same anim_speed/_crouch_speed ratio as before rather than guessing
+	// a new absolute number: 1.3022 / 2.5 (old speed) -> scaled to the new
+	// 2.0 crouch speed.
+	float _crouch_anim_speed = 1.0418f; // was 1.3022f (for old _crouch_speed = 2.5f)
 
 	// NEW: see the RotationMode enum comment above.
 	RotationMode _rotation_mode = RotationMode::LOOKING_DIRECTION; // default preserves existing behavior
 	bool _aiming = false; // set via set_aiming() - wire to your own "hold to aim" input action
 
-	// NEW: in VELOCITY_DIRECTION mode, idle holds the current facing until
-	// camera divergence crosses _turn_trigger_deg (see _rotate_mesh) -
-	// angle-threshold based, not time based.
-	float _acceleration = 18.0f;
-	float _deceleration = 22.0f;
-	// NEW: scales _deceleration down at higher speeds, so stopping from a
-	// sprint takes meaningfully longer than stopping from a walk - not
-	// just "more distance because you were faster," genuinely slower to
-	// brake, matching how a real stop from a sprint takes more controlled
-	// steps than a walk does. 1.0 = no scaling (walk speed and below).
-	float _sprint_stop_decel_scale = 0.4f; // sprint takes ~2.5x longer to stop than a flat decel would give
-	float _run_stop_decel_scale = 0.65f;
+	// NEW: replaced the old flat ground accel/decel + two hand-tuned "stop
+	// scale" hacks below with the real curve ALS uses. Parsed byte-exact
+	// from the Unreal project's NormalMovement.uasset (a CurveVector keyed
+	// by "MappedSpeed": 0=idle, 1=walk, 2=run, 3=sprint). Values converted
+	// from Unreal's cm/s^2 to Godot's m/s^2 (/100). See _eval_movement_curve
+	// and _get_mapped_speed in the .cpp. The old flat _acceleration/
+	// _deceleration/_sprint_stop_decel_scale/_run_stop_decel_scale fields
+	// are gone - this curve produces that same "sprint takes longer to
+	// stop" feel, but for real (it's ALS's actual authored curve, not an
+	// approximation), and now also varies ACCELERATION by speed, which the
+	// flat constant never did.
+	//
+	// MaxAcceleration: flat 20 m/s^2 through walk+run, holds (RCIM_Constant
+	// in the source curve - the drop is a step, not a ramp) right up until
+	// just past run speed, then drops to 7.5 m/s^2 for sprint.
+	static constexpr CurveKey ACCEL_CURVE[5] = {
+		{ 0.0f, 20.0f, true }, { 1.0f, 20.0f, true }, { 2.0f, 20.0f, true },
+		{ 2.1f, 7.5f, false }, { 3.0f, 7.5f, false }
+	};
+	// BrakingDeceleration: smooth linear ramp-down, 15 -> 12.5 -> 5 m/s^2.
+	static constexpr CurveKey DECEL_CURVE[4] = {
+		{ 0.0f, 15.0f, false }, { 1.0f, 15.0f, false },
+		{ 2.0f, 12.5f, false }, { 3.0f, 5.0f, false }
+	};
+	// GroundFriction: this is the piece the first pass at this dropped,
+	// which is why it felt icy - Unreal's real ApplyVelocityBraking()
+	// combines THIS (a proportional/exponential drag on velocity) with
+	// BrakingDeceleration (a constant term) every physics step; friction
+	// alone is what actually kills the slide at walk/run speed, not
+	// BrakingDeceleration. Also smooth linear ramp-down, 5 -> 4 -> 0.5.
+	static constexpr CurveKey FRICTION_CURVE[4] = {
+		{ 0.0f, 5.0f, false }, { 1.0f, 5.0f, false },
+		{ 2.0f, 4.0f, false }, { 3.0f, 0.5f, false }
+	};
+	// NEW: ALS's real rotation interp-speed curve (NormalRotation.uasset),
+	// keyed by the same MappedSpeed axis (0=idle,1=walk,2=run,3=sprint).
+	// These are RInterpTo-style "interp speed" values, NOT degrees/second -
+	// see _eval_rotation_curve/_rinterp_to_deg in the .cpp for how they're
+	// actually used. Byte-exact from the asset, tangents included since
+	// this curve is genuinely cubic (unlike the movement curves).
+	// NOTE: these values are much slower than this project's existing
+	// _move_turn_speed/_mesh_turn_speed (3600/2400 deg/s, deliberately
+	// bumped up to KILL turn-lag per the comment above those fields) -
+	// wiring this in for real will make turning noticeably slower/softer
+	// than what this project currently has, reversing that earlier
+	// tuning. Only applied to the MOVING case below; idle still uses the
+	// existing threshold+lag system, since ALS pairs this curve's very
+	// slow idle value (0.5) with a dedicated Turn-In-Place animation this
+	// project doesn't have - using it raw at idle would look broken, not
+	// authentic.
+	static constexpr RotCurveKey ROTATION_CURVE[4] = {
+		{ 0.0f, 0.5f, 6.489353f, 6.489353f },
+		{ 1.0f, 4.0f, 0.0f, 0.0f },
+		{ 2.0f, 5.0f, 3.792662f, 3.792662f },
+		{ 3.0f, 20.0f, 26.585165f, 26.585165f }
+	};
 	float _air_acceleration = 6.0f;
 	float _air_deceleration = 4.0f;
 	float _jump_velocity = 6.5f;
@@ -365,6 +438,12 @@ private:
 	void _handle_crouch(bool p_want);
 	void _move_horizontal(float p_dt, const Vector3 &p_wish,
 			float p_speed, Vector3 &r_vel) const;
+	// NEW: real ALS ground accel/decel, replacing the old flat constants -
+	// see the ACCEL_CURVE/DECEL_CURVE comment above for where the numbers
+	// come from.
+	static float _eval_movement_curve(float p_t, const CurveKey *p_keys, int p_count);
+	static float _eval_rotation_curve(float p_t, const RotCurveKey *p_keys, int p_count);
+	float _get_mapped_speed(float p_speed_xz) const;
 	void _rotate_mesh(float p_dt);
 
 	// new animation-side logic
@@ -440,10 +519,8 @@ public:
 	void set_crouch_anim_speed(float v) { _crouch_anim_speed = v; }
 	float get_crouch_speed() const { return _crouch_speed; }
 	void set_crouch_speed(float v) { _crouch_speed = v; }
-	float get_acceleration() const { return _acceleration; }
-	void set_acceleration(float v) { _acceleration = v; }
-	float get_deceleration() const { return _deceleration; }
-	void set_deceleration(float v) { _deceleration = v; }
+	// (ground accel/decel are no longer exposed as flat float tunables -
+	// see ACCEL_CURVE/DECEL_CURVE above)
 	float get_air_acceleration() const { return _air_acceleration; }
 	void set_air_acceleration(float v) { _air_acceleration = v; }
 	float get_air_deceleration() const { return _air_deceleration; }

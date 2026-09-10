@@ -52,8 +52,7 @@ void PlayerController::_bind_methods() {
 	BF(sprint_anim_speed, 0.5, 30)
 	BF(crouch_anim_speed, 0.5, 15)
 	BF(crouch_speed, 0.5, 10)
-	BF(acceleration, 1, 50)
-	BF(deceleration, 1, 80)
+	// (ground accel/decel BF bindings removed - now curve-driven, see .h)
 	BF(air_acceleration, 1, 50)
 	BF(air_deceleration, 1, 50)
 	BF(jump_velocity, 1, 30)
@@ -636,39 +635,140 @@ void PlayerController::_handle_crouch(bool p_want) {
 	emit_signal("crouch_changed", _crouching);
 }
 
+// ── ALS movement curve evaluation ────────────────────────────────────────────
+// See CurveKey/ACCEL_CURVE/DECEL_CURVE in the header for where these numbers
+// come from (parsed byte-exact from Unreal's NormalMovement.uasset).
+float PlayerController::_eval_movement_curve(float p_t, const CurveKey *p_keys, int p_count) {
+	if (p_t <= p_keys[0].time) {
+		return p_keys[0].value;
+	}
+	for (int i = 0; i < p_count - 1; i++) {
+		if (p_t <= p_keys[i + 1].time) {
+			if (p_keys[i].step) {
+				return p_keys[i].value; // RCIM_Constant: hold, don't lerp
+			}
+			const float span = p_keys[i + 1].time - p_keys[i].time;
+			const float a = span > 0.0001f ? (p_t - p_keys[i].time) / span : 0.0f;
+			return Math::lerp(p_keys[i].value, p_keys[i + 1].value, a);
+		}
+	}
+	return p_keys[p_count - 1].value;
+}
+
+// Mirrors ALS's real GetMappedSpeed(): 0 at idle, 1 at walk speed, 2 at run
+// speed, 3 at sprint speed, piecewise linear between - this is the X-axis
+// the curves above are keyed against, NOT raw speed directly.
+float PlayerController::_get_mapped_speed(float p_speed_xz) const {
+	if (p_speed_xz <= _walk_speed) {
+		return _walk_speed > 0.0001f ? p_speed_xz / _walk_speed : 0.0f;
+	} else if (p_speed_xz <= _run_speed) {
+		return 1.0f + (p_speed_xz - _walk_speed) / MAX(_run_speed - _walk_speed, 0.0001f);
+	}
+	return 2.0f + (p_speed_xz - _run_speed) / MAX(_sprint_speed - _run_speed, 0.0001f);
+}
+
+// NEW: real cubic Hermite (via Bezier) evaluation, ported from Unreal's
+// FRichCurve::Eval for RCIM_Cubic keys - NOT a lerp. Matches Unreal's own
+// formula: tangents are scaled by (segment length / 3) to form Bezier
+// control points, then evaluated with the standard cubic Bezier blend.
+float PlayerController::_eval_rotation_curve(float p_t, const RotCurveKey *p_keys, int p_count) {
+	if (p_t <= p_keys[0].time) {
+		return p_keys[0].value;
+	}
+	for (int i = 0; i < p_count - 1; i++) {
+		const RotCurveKey &k1 = p_keys[i];
+		const RotCurveKey &k2 = p_keys[i + 1];
+		if (p_t <= k2.time) {
+			const float diff = k2.time - k1.time;
+			if (diff <= 0.0001f) {
+				return k2.value;
+			}
+			const float alpha = (p_t - k1.time) / diff;
+			const float one_third = 1.0f / 3.0f;
+			const float p0 = k1.value;
+			const float p3 = k2.value;
+			const float p1 = p0 + (k1.leave_tangent * diff * one_third);
+			const float p2 = p3 - (k2.arrive_tangent * diff * one_third);
+			const float a = 1.0f - alpha;
+			return a * a * a * p0 + 3.0f * a * a * alpha * p1 + 3.0f * a * alpha * alpha * p2 + alpha * alpha * alpha * p3;
+		}
+	}
+	return p_keys[p_count - 1].value;
+}
+
 // ── horizontal movement ───────────────────────────────────────────────────────
+// This is a direct port of Unreal's real UCharacterMovementComponent::
+// CalcVelocity() + ApplyVelocityBraking() - not an approximation. The
+// earlier move_toward-based version blended direction and magnitude
+// together using one accel value, which is NOT what Unreal does and is
+// why it felt icy/slidey when turning. Unreal keeps them separate:
+//   - No input (or over max speed): ApplyVelocityBraking - friction
+//     (proportional drag) + BrakingDeceleration (flat opposing accel)
+//     combine to slow the vector down, in whatever direction it's
+//     already pointed.
+//   - Input held: direction is reoriented toward the input direction at
+//     a rate driven by FRICTION (not MaxAcceleration!), speed magnitude
+//     is preserved during that step, and THEN Acceleration*dt is added
+//     to change magnitude, clamped to max speed.
 void PlayerController::_move_horizontal(float p_dt, const Vector3 &p_wish,
 		float p_speed, Vector3 &r_vel) const {
 	const float vy = r_vel.y;
 	r_vel.y = 0.0f;
-	const float accel = _on_ground ? _acceleration : _air_acceleration;
-	float decel = _on_ground ? _deceleration : _air_deceleration;
 
-	if (p_wish.length_squared() > 0.001f) {
-		if (p_wish.length_squared() > 0.001f) {
-			r_vel = r_vel.move_toward(p_wish * p_speed, accel * p_dt);
+	float accel = _air_acceleration;
+	float decel = _air_deceleration;
+	float friction = 0.0f; // no ground friction term in the air
+	if (_on_ground) {
+		const float speed_xz = Math::sqrt(r_vel.x * r_vel.x + r_vel.z * r_vel.z);
+		const float mapped = _get_mapped_speed(speed_xz);
+		accel = _eval_movement_curve(mapped, ACCEL_CURVE, 5);
+		decel = _eval_movement_curve(mapped, DECEL_CURVE, 4);
+		friction = _eval_movement_curve(mapped, FRICTION_CURVE, 4);
+	}
+
+	const Vector3 wish_dir = p_wish.length_squared() > 0.0001f ? p_wish.normalized() : Vector3();
+	const Vector3 acceleration_vec = wish_dir * accel; // UE's "Acceleration" member
+	const bool zero_acceleration = acceleration_vec.length_squared() < 0.0001f;
+
+	Vector3 vel_xz(r_vel.x, 0.0f, r_vel.z);
+	const float max_speed = p_speed;
+	const bool velocity_over_max = vel_xz.length_squared() > (max_speed * max_speed) + 0.01f;
+
+	if (zero_acceleration || velocity_over_max) {
+		const Vector3 old_vel = vel_xz;
+		// ApplyVelocityBraking: friction (proportional) + BrakingDeceleration
+		// (flat, opposing current direction) combined, every step.
+		if (vel_xz.length_squared() > 0.0001f && (friction > 0.0f || decel > 0.0f)) {
+			const Vector3 rev_accel = decel > 0.0f ? -decel * vel_xz.normalized() : Vector3();
+			Vector3 new_vel = vel_xz + (-friction * vel_xz + rev_accel) * p_dt;
+			if (new_vel.dot(old_vel) <= 0.0f) { // don't reverse direction
+				new_vel = Vector3();
+			}
+			vel_xz = new_vel;
+		}
+		// Don't let braking pull us below max speed if we started over it
+		// and are still trying to move that way.
+		if (velocity_over_max && vel_xz.length_squared() < max_speed * max_speed && old_vel.dot(acceleration_vec) > 0.0f) {
+			vel_xz = old_vel.normalized() * max_speed;
 		}
 	} else {
-		// NEW: speed-aware stopping - a flat decel meant sprint and walk
-		// both braked at the SAME rate, just covering more distance at
-		// higher speed. That's not how a real stop feels - stopping from
-		// a sprint takes noticeably longer/more controlled than stopping
-		// from a walk, not just proportionally more distance. Scale decel
-		// down based on how fast we actually were going THIS frame
-		// (before any braking has been applied yet), so a sprint-to-stop
-		// genuinely takes longer in real time, matching the Stop
-		// animation's own longer duration instead of the capsule halting
-		// out of sync with it.
-		const float speed_xz = Math::sqrt(r_vel.x * r_vel.x + r_vel.z * r_vel.z);
-		if (speed_xz > _sprint_speed - 0.1f) {
-			decel *= _sprint_stop_decel_scale;
-		} else if (speed_xz > _run_speed - 0.1f) {
-			decel *= _run_stop_decel_scale;
-		}
-		const float t = MIN(decel * p_dt, 1.0f);
-		r_vel.x *= (1.0f - t);
-		r_vel.z *= (1.0f - t);
+		// Friction reorients velocity DIRECTION toward the input direction
+		// (magnitude preserved here - acceleration changes magnitude below).
+		const float vel_size = vel_xz.length();
+		const Vector3 target_dir_vel = wish_dir * vel_size;
+		const float blend_t = MIN(p_dt * friction, 1.0f);
+		vel_xz = vel_xz - (vel_xz - target_dir_vel) * blend_t;
 	}
+
+	if (!zero_acceleration) {
+		vel_xz += acceleration_vec * p_dt;
+		if (vel_xz.length_squared() > max_speed * max_speed) {
+			vel_xz = vel_xz.normalized() * max_speed;
+		}
+	}
+
+	r_vel.x = vel_xz.x;
+	r_vel.z = vel_xz.z;
 	r_vel.y = vy;
 }
 
@@ -746,12 +846,30 @@ void PlayerController::_rotate_mesh(float p_dt) {
 
 	const float diff_deg = have_target ? angle_difference_deg(body_yaw_deg, target_yaw_deg) : 0.0f;
 
-	const float turn_speed_deg_s = moving ? _move_turn_speed : _mesh_turn_speed;
-	const float max_step_deg = turn_speed_deg_s * p_dt;
-
-	// Clamp, don't lerp - this is the actual anti-overshoot guarantee.
-	const float step_deg = CLAMP(diff_deg, -max_step_deg, max_step_deg);
-	_mesh_yaw += Math::deg_to_rad(step_deg);
+	if (moving) {
+		// NEW: real ALS RInterpTo-style turn, using the NormalRotation
+		// curve evaluated at the current mapped speed - replaces the old
+		// flat _move_turn_speed clamp-step for the moving case. Unreal's
+		// FMath::RInterpTo does: t = clamp(dt * InterpSpeed, 0, 1); result
+		// = Lerp(current, target, t) - a proportional-remaining-distance
+		// closer, not a fixed degrees/sec cap, so it naturally eases
+		// rather than moving at constant angular speed.
+		const Vector3 v = get_velocity();
+		const float speed_xz = Math::sqrt(v.x * v.x + v.z * v.z);
+		const float mapped = _get_mapped_speed(speed_xz);
+		const float interp_speed = _eval_rotation_curve(mapped, ROTATION_CURVE, 4);
+		const float t = CLAMP(interp_speed * p_dt, 0.0f, 1.0f);
+		_mesh_yaw += Math::deg_to_rad(diff_deg) * t;
+	} else {
+		// Idle keeps the existing threshold+lag system - see the ROTATION_CURVE
+		// comment in the header for why (ALS pairs its idle value with a
+		// dedicated Turn-In-Place anim this project doesn't have).
+		const float turn_speed_deg_s = _mesh_turn_speed;
+		const float max_step_deg = turn_speed_deg_s * p_dt;
+		// Clamp, don't lerp - this is the actual anti-overshoot guarantee.
+		const float step_deg = CLAMP(diff_deg, -max_step_deg, max_step_deg);
+		_mesh_yaw += Math::deg_to_rad(step_deg);
+	}
 	_mesh_root->set_rotation(Vector3(0.0f, _mesh_yaw, 0.0f));
 
 	// NEW (Rotation Mode): head/spine look-follow must always track the
