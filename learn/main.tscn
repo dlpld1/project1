@@ -13,7 +13,7 @@ size = Vector3(8.859, 1.05, 10.688)
 
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_v00q4"]
 radius = 0.092285156
-height = 1.5821831
+height = 1.7499663
 
 [sub_resource type="StandardMaterial3D" id="StandardMaterial3D_e7mq3"]
 resource_name = "Ch36_Body"
@@ -236,7 +236,7 @@ look_ik_path = NodePath("CharacterMesh/Skeleton3D/HeadLookFootIkModifier")
 rotation_mode = 0
 
 [node name="CollisionShape3D" type="CollisionShape3D" parent="PlayerController" unique_id=519789565]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.053766668, 0)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.030124843, 0)
 shape = SubResource("CapsuleShape3D_v00q4")
 
 [node name="CharacterMesh" type="Node3D" parent="PlayerController" unique_id=1462914367]
