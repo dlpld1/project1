@@ -20,7 +20,8 @@
 //   |   `- Crouch -> MotionMachine (Idle/Walk[blend2D]/Rotate/
 //   |                TurnInPlace{L90,L180,R90,R180})
 //   |- Jump / Fall
-//   |- LandLight / LandHeavy / LandRoll   (one-shots, auto-return to StanceMachine)
+//   |- Land / LandRoll   (one-shots, auto-return to StanceMachine; Land is
+//      itself a continuous Light<->Heavy blend, not two separate states)
 //   |- MantleLow{LH,RH} / MantleHigh      (one-shots, auto-return to StanceMachine)
 //   |- GetUp{Front,Back}                  (one-shot, auto-return to StanceMachine)
 //   `- Ragdoll                            (manual travel in/out from StanceMachine,

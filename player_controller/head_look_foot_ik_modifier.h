@@ -107,6 +107,19 @@ public:
 
 	float get_foot_ray_length() const { return _foot_ray_length; }
 	void set_foot_ray_length(float v) { _foot_ray_length = v; }
+	// NEW: real ALS values, byte-exact from the AnimBP's CDO defaults -
+	// replaces the old single symmetric _foot_ray_length (which used the
+	// same distance both above and below the foot). Trace starts
+	// _ik_trace_above_foot above the foot bone, searches down to
+	// _ik_trace_below_foot below it. foot_height offsets the target so the
+	// bone lands FootHeight above the actual ground hit (real ALS's foot
+	// mesh sole sits that far below the bone origin), not clipping through.
+	float get_ik_trace_above_foot() const { return _ik_trace_above_foot; }
+	void set_ik_trace_above_foot(float v) { _ik_trace_above_foot = v; }
+	float get_ik_trace_below_foot() const { return _ik_trace_below_foot; }
+	void set_ik_trace_below_foot(float v) { _ik_trace_below_foot = v; }
+	float get_foot_height() const { return _foot_height; }
+	void set_foot_height(float v) { _foot_height = v; }
 
 	float get_foot_offset_smoothing() const { return _foot_offset_smoothing; }
 	void set_foot_offset_smoothing(float v) { _foot_offset_smoothing = v; }
@@ -151,6 +164,13 @@ public:
 		_curve_lock_l = p_lock_l;
 		_curve_lock_r = p_lock_r;
 	}
+	// NEW: real ALS Enable_FootIK_L/R animation curves (extracted per clip):
+	// 0 = ground IK fully off (offsets cleared), 1 = fully on. Defaults to 1
+	// so normal locomotion is unaffected; only the action montages ramp it.
+	void set_curve_foot_ik_enable(float p_l, float p_r) {
+		_curve_ik_enable_l = CLAMP(p_l, 0.0f, 1.0f);
+		_curve_ik_enable_r = CLAMP(p_r, 0.0f, 1.0f);
+	}
 
 private:
 	bool _cache_ready = false;
@@ -172,6 +192,25 @@ private:
 
 	bool _foot_ik_enabled = true;
 	float _foot_ray_length = 0.5f;
+
+	// NEW: real ALS byte-exact values (AnimBP CDO: IK_TraceDistanceAboveFoot
+	// = 50cm, IK_TraceDistanceBelowFoot = 45cm, FootHeight = 13.5cm).
+	// _foot_ray_length above is kept as a fallback/legacy field but no
+	// longer used by the trace itself once these are wired in.
+	float _ik_trace_above_foot = 0.5f;
+	float _ik_trace_below_foot = 0.45f;
+	float _foot_height = 0.135f;
+
+	// NEW: per-foot ground-normal rotation offset (pitch/roll to match
+	// slope) - real ALS applies this alongside the vertical position
+	// offset; this modifier previously only did the position half.
+	Quaternion _current_l_foot_rot_offset;
+	Quaternion _current_r_foot_rot_offset;
+	// Real ALS RInterpTo speed for the foot rotation offset, byte-exact
+	// from SetFootOffsets (30.0) - was 15.0 (a guess matching the
+	// position-offset field's default, which was itself superseded by the
+	// real asymmetric 30/15 split, see kFootOffsetInterpSpeedDown/Up).
+	float _foot_rot_offset_smoothing = 30.0f;
 
 	// NEW: separate from _foot_ray_length (which is how far the raycast
 	// SEARCHES for ground). This caps how large a correction the IK will
@@ -208,8 +247,19 @@ private:
 	// p_alpha blends the resulting rotation delta toward identity (0 = no
 	// effect, 1 = full solve, matching Foot IK's implicit always-1.0 use).
 	// Bone-agnostic on purpose - shared by Foot IK and Hand IK.
+	// NEW: r_tip_parent_basis_after, if given, receives the MID bone's
+	// resulting skeleton-space basis after the solve (the tip/foot bone's
+	// actual parent) - lets a caller correctly compose an additional
+	// rotation onto the tip bone afterward (see solve_foot's foot-rotation
+	// composition), using the exact same parent-local conversion this
+	// function already uses internally for hip/knee, instead of
+	// duplicating that math or (wrongly) using the PRE-solve parent basis.
 	void _apply_two_bone_ik(Skeleton3D *p_sk, int p_root, int p_mid, int p_tip,
-	const Vector3 &p_target_world, float p_alpha = 1.0f);
+			const Vector3 &p_target_world, float p_alpha = 1.0f, Basis *r_tip_parent_basis_after = nullptr,
+			const Vector3 *p_pole_world = nullptr);
+	// NEW: p_pole_world, if given, replaces the animated knee as the bend-plane
+	// reference (real ALS's TwoBoneIK JointTarget - see solve_foot for how
+	// it's built). Null keeps the old behavior, so Hand IK is unaffected.
 
 	float _l_time_since_hit = 999.0f;
 	float _r_time_since_hit = 999.0f;
@@ -220,12 +270,32 @@ private:
 	float _hips_base_local_y = 0.0f;
 	bool _hips_base_cached = false;
 
+	float _curve_ik_enable_l = 1.0f;
+	float _curve_ik_enable_r = 1.0f;
 	float _curve_lock_l = 0.0f;
 	float _curve_lock_r = 0.0f;
 	Vector3 _l_locked_world;
 	Vector3 _r_locked_world;
+	// NEW: real ALS's FootLock captures BOTH location and rotation - this
+	// modifier previously only tracked position. Captured/compensated for
+	// capsule rotation the exact same way as _l_locked_world/_r_locked_world.
+	Quaternion _l_locked_world_rot;
+	Quaternion _r_locked_world_rot;
 	bool _l_curve_locked = false;
 	bool _r_curve_locked = false;
+	// NEW: continuous lock alpha (real ALS's CurrentFootLockAlpha), not a
+	// binary threshold - see the hysteresis rule in _apply_foot_ik.
+	float _l_lock_alpha = 0.0f;
+	float _r_lock_alpha = 0.0f;
+	// NEW: real ALS's SetFootLockOffsets compensates a locked foot for the
+	// capsule's own movement/rotation SINCE LAST FRAME (incremental, not a
+	// frozen world point) - without this, turning in place while a foot is
+	// locked drags the foot around with the capsule instead of staying
+	// visually planted. Tracks the skeleton's own transform each frame
+	// this modifier runs, so the delta is always "since the last time we
+	// looked," regardless of physics/process timing.
+	Transform3D _last_skel_xform;
+	bool _last_skel_xform_valid = false;
 
 	RID _self_rid;
 	uint32_t _ground_collision_mask = 1;

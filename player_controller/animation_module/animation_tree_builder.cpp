@@ -77,6 +77,17 @@ Ref<AnimationNodeAnimation> leaf(const StringName &p_clip) {
 // ".../<state_name>/Scale/scale" (see AnimationDriver::update()); this
 // function only builds the wiring, always starting at scale=1 (no change
 // in behavior until something actually writes a different value).
+// Reports a suspicious blend-tree connection BY LINE NUMBER before making it. A startup log showed
+// `Condition "output == p_output_node" is true` from connect_node with no indication of which call;
+// that error silently leaves a node unconnected. Behaviour is otherwise identical to connect_node.
+static void connect_checked(const Ref<AnimationNodeBlendTree> &p_bt, int p_line, const StringName &p_dest, int p_idx, const StringName &p_src) {
+	if (p_src == StringName("output") || p_dest == p_src || !p_bt->has_node(p_src) || !p_bt->has_node(p_dest)) {
+		print_line(vformat("[builder] suspicious connect_node at animation_tree_builder.cpp:%d  dest=%s idx=%d src=%s (has_dest=%s has_src=%s)",
+				p_line, String(p_dest), p_idx, String(p_src), p_bt->has_node(p_dest) ? "yes" : "NO", p_bt->has_node(p_src) ? "yes" : "NO"));
+	}
+	p_bt->connect_node(p_dest, p_idx, p_src);
+}
+
 Ref<AnimationNodeBlendTree> wrap_with_time_scale(const Ref<AnimationNode> &p_inner) {
 	Ref<AnimationNodeBlendTree> bt;
 	bt.instantiate();
@@ -84,8 +95,31 @@ Ref<AnimationNodeBlendTree> wrap_with_time_scale(const Ref<AnimationNode> &p_inn
 	Ref<AnimationNodeTimeScale> ts;
 	ts.instantiate();
 	bt->add_node("Scale", ts);
-	bt->connect_node("Scale", 0, "Source");
-	bt->connect_node("output", 0, "Scale");
+	connect_checked(bt, __LINE__, "Scale", 0, "Source");
+	connect_checked(bt, __LINE__, "output", 0, "Scale");
+	return bt;
+}
+
+// NEW: real ALS doesn't let the Look_D/F/U_Sweep clips free-play - it
+// explicitly SCRUBS them via a NormalizedTime parameter (confirmed from the
+// actual AnimBP: a BlendSpaceEvaluator node takes an explicit NormalizedTime
+// input, fed by LeftYawTime/RightYawTime/ForwardYawTime depending on which
+// state is active). The previous pass at this just played these as normal
+// looping clips, completely disconnected from actual look direction - this
+// wrapper is what makes the seek-to-a-specific-pose behavior possible at
+// all. Same "/Source" naming convention as wrap_with_time_scale above, so
+// the resulting parameter path is "<node>/Source/Seek/seek_request" -
+// unverified against the actual running scene, same caveat as other
+// parameter-path assumptions in this file (e.g. MantleHigh's Scale path).
+Ref<AnimationNodeBlendTree> wrap_with_time_seek(const Ref<AnimationNode> &p_inner) {
+	Ref<AnimationNodeBlendTree> bt;
+	bt.instantiate();
+	bt->add_node("Source", p_inner);
+	Ref<AnimationNodeTimeSeek> seek;
+	seek.instantiate();
+	bt->add_node("Seek", seek);
+	connect_checked(bt, __LINE__, "Seek", 0, "Source");
+	connect_checked(bt, __LINE__, "output", 0, "Seek");
 	return bt;
 }
 
@@ -224,6 +258,41 @@ Ref<AnimationNodeBlendSpace2D> build_direction_gait_leaf(const String &p_dir_suf
 	return bs;
 }
 
+// NEW: real ALS crouch equivalent, confirmed via a Ctrl+C text trace of
+// "(CLF) Locomotion Cycles" - a TwoWayBlend between a static ALS_CLF_WalkPose
+// (a SequenceEvaluator frozen at time 0, NOT a per-direction pose like
+// standing's WalkPose_F/L/R - crouch uses ONE universal pose for every
+// direction) and the moving directional cycle, with Alpha fed by the same
+// shared StrideBlend variable standing uses. No Run axis: crouch has only
+// one gait (see _crouch_speed), so this is 1D, not 2D like standing's.
+// (This also resolved the CLF/CRF mystery: CRF never appears in this graph
+// at all - the earlier "foot-lead" theory was wrong.)
+Ref<AnimationNodeBlendSpace1D> build_crouch_gait_leaf(const String &p_dir_suffix) {
+	Ref<AnimationNodeBlendSpace1D> bs;
+	bs.instantiate();
+	bs->set_min_space(0.0f);
+	bs->set_max_space(1.0f);
+	bs->add_blend_point(leaf("ALS_CLF_WalkPose"), 0.0f, -1, "WalkPose");
+	bs->add_blend_point(leaf(StringName(vformat("ALS_CLF_Walk_%s", p_dir_suffix))), 1.0f, -1, "Walk");
+	bs->set_sync_mode(AnimationNodeBlendSpace1D::SYNC_MODE_CYCLIC_MUTABLE);
+	return bs;
+}
+
+// Outer: the 4 crouch directions (F/B/L/R - no diagonals, matching the real
+// CLF_Directional States confirmed earlier), each now a stride-blended leaf
+// instead of a flat clip.
+Ref<AnimationNodeBlendSpace2D> build_crouch_movement_blend_space() {
+	Ref<AnimationNodeBlendSpace2D> bs;
+	bs.instantiate();
+	bs->add_blend_point(build_crouch_gait_leaf("F"), Vector2(0.0f, 1.0f), -1, "F");
+	bs->add_blend_point(build_crouch_gait_leaf("B"), Vector2(0.0f, -1.0f), -1, "B");
+	bs->add_blend_point(build_crouch_gait_leaf("L"), Vector2(-1.0f, 0.0f), -1, "L");
+	bs->add_blend_point(build_crouch_gait_leaf("R"), Vector2(1.0f, 0.0f), -1, "R");
+	bs->set_auto_triangles(true);
+	bs->set_sync_mode(AnimationNodeBlendSpace2D::SYNC_MODE_CYCLIC_MUTABLE);
+	return bs;
+}
+
 // Outer: blends between six per-direction nested spaces based on movement
 // direction - same six positions build_walk_blend_space() used to use for
 // a single flat gait, just each point is now itself a full gait+stride
@@ -243,7 +312,6 @@ Ref<AnimationNodeBlendSpace2D> build_grounded_movement_blend_space() {
 	bs->set_auto_triangles(true);
 	return bs;
 }
-
 
 // NEW: directional jump. Blends between a neutral jump loop and the four
 // directional/gait jump clips based on the horizontal blend direction at
@@ -285,16 +353,34 @@ Ref<AnimationNode> build_pivot_leaf(const StringName &p_clip, float p_clip_lengt
 	return anim;
 }
 
+// Mantle clip leaf. CORRECTED: real ALS's StartingPosition is SECONDS and
+// HEIGHT-DEPENDENT (MapRangeClamped over the ledge height: Low 0.5 -> 0.0 s,
+// High 0.6 -> 0.0 s, feeding Montage_Play's InTimeToStartMontageAt), so it
+// cannot be a build-time constant. The previous pass baked in a static
+// fraction-of-length offset (0.75 s / 1.6 s), which was wrong on both counts.
+// The leaf is now wrapped in a TimeSeek and AnimationDriver seeks it to the
+// correct start time when a mantle begins. Uses leaf()'s kClipPrefix
+// convention. Parameter path caveat as with the other seek paths: unverified
+// against the running scene.
+Ref<AnimationNode> build_mantle_leaf(const StringName &p_clip) {
+	Ref<AnimationNodeAnimation> anim;
+	anim.instantiate();
+	anim->set_animation(StringName(kClipPrefix + String(p_clip)));
+	return wrap_with_time_seek(anim);
+}
+
 Ref<AnimationNode> build_pivot_blend_space() {
 	Ref<AnimationNodeBlendSpace2D> bs;
 	bs.instantiate();
-	// TODO: replace these placeholder lengths with each clip's REAL length
-	// in seconds (now that the rescale script has corrected them) once
-	// you've checked them in the Animation panel.
-	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_F", 0.5f), Vector2(0.0f, 1.0f), -1, "F");
-	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_B", 0.5f), Vector2(0.0f, -1.0f), -1, "B");
-	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_L", 0.5f), Vector2(-1.0f, 0.0f), -1, "L");
-	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_R", 0.5f), Vector2(1.0f, 0.0f), -1, "R");
+	// Real ALS_N_LocoDetail_Accel_{F,B,L,R} SequenceLength, confirmed
+	// byte-exact from each clip's AnimSequence uasset (NumFrames=31,
+	// SequenceLength=1.0s for all four) - the old 0.5f here was a
+	// placeholder guess and was wrong (offset was landing at 0.125s
+	// instead of the real 0.25s = 25% into a 1.0s clip).
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_F", 1.0f), Vector2(0.0f, 1.0f), -1, "F");
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_B", 1.0f), Vector2(0.0f, -1.0f), -1, "B");
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_L", 1.0f), Vector2(-1.0f, 0.0f), -1, "L");
+	bs->add_blend_point(build_pivot_leaf("ALS_N_LocoDetail_Accel_R", 1.0f), Vector2(1.0f, 0.0f), -1, "R");
 	bs->set_auto_triangles(true);
 	bs->set_sync_mode(AnimationNodeBlendSpace2D::SYNC_MODE_INDEPENDENT);
 	// Wrap the WHOLE space once - matches how Stand_WalkRun etc. are
@@ -303,10 +389,6 @@ Ref<AnimationNode> build_pivot_blend_space() {
 	// which is why the parameter paths below gain a "/Source" segment.
 	return wrap_with_time_scale(bs);
 }
-
-
-
-
 
 // Real ALS Lean: 2D blend space over 5 authored additive poses
 // (LeanPose_0/F/B/L/R), replacing the procedural spine-bone banking math.
@@ -326,6 +408,24 @@ Ref<AnimationNodeBlendSpace2D> build_lean_blend_space() {
 	return bs;
 }
 
+// NEW: real ALS's In-Air lean pose - same shape/technique as
+// build_lean_blend_space() above, just the Falling_LeanPose set instead of
+// the grounded LeanPose set, and driven by horizontal AIR velocity
+// direction rather than ground movement direction. This set existed in the
+// asset list but wasn't wired into the tree at all before - "Fall" was
+// just the flat FallLoop clip with no directional lean.
+Ref<AnimationNodeBlendSpace2D> build_falling_lean_blend_space() {
+	Ref<AnimationNodeBlendSpace2D> bs;
+	bs.instantiate();
+	bs->add_blend_point(leaf("ALS_N_Falling_LeanPose_0"), Vector2(0.0f, 0.0f), -1, "Center");
+	bs->add_blend_point(leaf("ALS_N_Falling_LeanPose_F"), Vector2(0.0f, 1.0f), -1, "F");
+	bs->add_blend_point(leaf("ALS_N_Falling_LeanPose_B"), Vector2(0.0f, -1.0f), -1, "B");
+	bs->add_blend_point(leaf("ALS_N_Falling_LeanPose_L"), Vector2(-1.0f, 0.0f), -1, "L");
+	bs->add_blend_point(leaf("ALS_N_Falling_LeanPose_R"), Vector2(1.0f, 0.0f), -1, "R");
+	bs->set_auto_triangles(true);
+	return bs;
+}
+
 // Real ALS Look: 1D blend space over the three pitch Sweep clips, blending
 // Look_D_Sweep (-90) -> Look_F_Sweep (0, neutral) -> Look_U_Sweep (+90),
 // replacing the pitch component of HeadLookFootIkModifier's procedural
@@ -335,13 +435,69 @@ Ref<AnimationNodeBlendSpace1D> build_look_blend_space() {
 	bs.instantiate();
 	bs->set_min_space(-90.0f);
 	bs->set_max_space(90.0f);
-	bs->add_blend_point(leaf("ALS_N_Look_D_Sweep"), -90.0f, -1, "Down");
-	bs->add_blend_point(leaf("ALS_N_Look_F_Sweep"), 0.0f, -1, "Forward");
-	bs->add_blend_point(leaf("ALS_N_Look_U_Sweep"), 90.0f, -1, "Up");
+	// NEW: each sweep clip now wrapped with wrap_with_time_seek so the
+	// horizontal look position can be explicitly driven (see comment
+	// there) - real ALS scrubs these via NormalizedTime, it doesn't let
+	// them free-play.
+	bs->add_blend_point(wrap_with_time_seek(leaf("ALS_N_Look_D_Sweep")), -90.0f, -1, "Down");
+	bs->add_blend_point(wrap_with_time_seek(leaf("ALS_N_Look_F_Sweep")), 0.0f, -1, "Forward");
+	bs->add_blend_point(wrap_with_time_seek(leaf("ALS_N_Look_U_Sweep")), 90.0f, -1, "Up");
 	bs->set_sync_mode(AnimationNodeBlendSpace1D::SYNC_MODE_INDEPENDENT);
 	return bs;
 }
 
+// REWORKED to the real ALS Fall state graph (traced from the AnimBP):
+//   FallLoop <-> FallLoop_Fast  (TwoWayBlend, alpha from FallSpeed)
+//   <-> ALS_Flail               (second TwoWayBlend, alpha from FallSpeed)
+//   Land_Heavy <-> Land_Light   (frozen at their first frame, alpha from FallSpeed)
+//   result = Lerp(fall pose, land pose, LandPrediction)
+// The old version was a 1D blend space of FallLoop/FallLoop_Fast driven by a
+// guessed ratio, and had no Flail and no landing anticipation. The alpha maps,
+// smoothing speeds and the prediction are driven from AnimationDriver::update.
+// Land clips are frozen with a TimeScale of 0 (the real graph uses
+// SequenceEvaluators at their default explicit time, i.e. frame 0).
+Ref<AnimationNodeBlendTree> build_fall_blend_tree() {
+	Ref<AnimationNodeBlendTree> bt;
+	bt.instantiate();
+	bt->add_node("FallLoop", leaf("ALS_N_FallLoop"));
+	bt->add_node("FallFast", leaf("ALS_N_FallLoop_Fast"));
+	bt->add_node("Flail", leaf("ALS_Flail"));
+	bt->add_node("LandHeavy", wrap_with_time_scale(leaf("ALS_N_Land_Heavy")));
+	bt->add_node("LandLight", wrap_with_time_scale(leaf("ALS_N_Land_Light")));
+	const char *blend_names[4] = { "BlendFast", "BlendFlail", "BlendLand", "BlendPred" };
+	for (int i = 0; i < 4; i++) {
+		Ref<AnimationNodeBlend2> b;
+		b.instantiate();
+		bt->add_node(blend_names[i], b);
+	}
+	connect_checked(bt, __LINE__, "BlendFast", 0, "FallLoop");
+	connect_checked(bt, __LINE__, "BlendFast", 1, "FallFast");
+	connect_checked(bt, __LINE__, "BlendFlail", 0, "BlendFast");
+	connect_checked(bt, __LINE__, "BlendFlail", 1, "Flail");
+	connect_checked(bt, __LINE__, "BlendLand", 0, "LandHeavy");
+	connect_checked(bt, __LINE__, "BlendLand", 1, "LandLight");
+	connect_checked(bt, __LINE__, "BlendPred", 0, "BlendFlail");
+	connect_checked(bt, __LINE__, "BlendPred", 1, "BlendLand");
+	connect_checked(bt, __LINE__, "output", 0, "BlendPred");
+	return bt;
+}
+
+// NEW: real ALS Land_Light -> Land_Heavy blend, replacing the old discrete
+// LandLight/LandHeavy two-state choice. Driven by frame.land_speed_ratio
+// (0-0.75, verified byte-exact from the real AnimGraph's TwoWayBlend
+// AlphaScaleBiasClamp - see PlayerController::LAND_SPEED_IN_MIN/MAX/OUT_MAX).
+// Max space is 0.75, not 1.0, matching that real cap: this pose never goes
+// fully Heavy at any fall speed.
+Ref<AnimationNodeBlendSpace1D> build_land_blend_space() {
+	Ref<AnimationNodeBlendSpace1D> bs;
+	bs.instantiate();
+	bs->set_min_space(0.0f);
+	bs->set_max_space(0.75f);
+	bs->add_blend_point(leaf("ALS_N_Land_Light"), 0.0f, -1, "Light");
+	bs->add_blend_point(leaf("ALS_N_Land_Heavy"), 0.75f, -1, "Heavy");
+	bs->set_sync_mode(AnimationNodeBlendSpace1D::SYNC_MODE_INDEPENDENT);
+	return bs;
+}
 
 Ref<AnimationNodeStateMachine> build_stand_motion() {
 	Ref<AnimationNodeStateMachine> sm;
@@ -390,7 +546,7 @@ Ref<AnimationNodeStateMachine> build_stand_motion() {
 	sm->add_node("StopL", wrap_with_time_scale(leaf("ALS_N_Stop_L_Down")));
 	sm->add_node("StopR", wrap_with_time_scale(leaf("ALS_N_Stop_R_Down")));
 
-// REWORKED: TurnInPlace pulled OUT of the plain locomotion hub. It used
+	// REWORKED: TurnInPlace pulled OUT of the plain locomotion hub. It used
 	// to sit in there with everything else, which meant every transition
 	// touching it was ADVANCE_MODE_ENABLED (manual only, both directions) -
 	// so nothing ever automatically handed control back to Idle once a
@@ -460,7 +616,7 @@ Ref<AnimationNodeStateMachine> build_crouch_motion() {
 	// ALS_CLF_Walk_F stand-in (a looping walk cycle, much rougher as a
 	// placeholder than the Stand Idle one above).
 	sm->add_node("Idle", leaf("ALS_CLF_Pose"));
-	sm->add_node("Walk", wrap_with_time_scale(build_walk_blend_space("CLF_Walk", false)));
+	sm->add_node("Walk", wrap_with_time_scale(build_crouch_movement_blend_space())); // NEW: real stride-blended crouch walk (see build_crouch_movement_blend_space)
 	sm->add_node("Rotate", leaf("ALS_CLF_Rotate_L90")); // same placeholder caveat as Stand
 	sm->add_node("TurnInPlace", build_turn_in_place("CLF"));
 
@@ -532,7 +688,7 @@ Ref<AnimationNodeStateMachine> build_stance_machine() {
 
 	// ── Crouch states ───────────────────────────────────────────────
 	sm->add_node("Crouch_Idle", leaf("ALS_CLF_Pose"));
-	sm->add_node("Crouch_Walk", wrap_with_time_scale(build_walk_blend_space("CLF_Walk", false)));
+	sm->add_node("Crouch_Walk", wrap_with_time_scale(build_crouch_movement_blend_space())); // NEW: real stride-blended crouch walk (see build_crouch_movement_blend_space)
 	sm->add_node("Crouch_Rotate", leaf("ALS_CLF_Rotate_L90"));
 	sm->add_node("Crouch_TurnInPlace", build_turn_in_place("CLF"));
 
@@ -586,12 +742,23 @@ Ref<AnimationNodeStateMachine> build_root() {
 	// leaf clip - see build_jump_blend_space(). AnimationDriver feeds it a
 	// blend_position the same way it feeds Walk/Run.
 	root->add_node("Jump", build_jump_blend_space());
-	root->add_node("Fall", leaf("ALS_N_FallLoop"));
+	root->add_node("Fall", build_fall_blend_tree());
 
-	Vector<StringName> mantle_states = { "LH", "RH" };
-	Vector<StringName> mantle_clips = { "ALS_N_Mantle_1m_LH", "ALS_N_Mantle_1m_RH" };
-	root->add_node("MantleLow", build_leaf_hub(mantle_states, mantle_clips, 0.1f));
-	root->add_node("MantleHigh", leaf("ALS_N_Mantle_2m"));
+	// NEW: real ALS StartPosition/PlayRate (see build_mantle_leaf comment) -
+	// built manually here (not via build_leaf_hub) so each LH/RH leaf can
+	// get its own start offset; Mantle_1m_LH/RH SequenceLength=1.5s,
+	// Mantle_2m=2.666667s, both byte-exact.
+	Ref<AnimationNodeStateMachine> mantle_low_hub;
+	mantle_low_hub.instantiate();
+	mantle_low_hub->set_state_machine_type(AnimationNodeStateMachine::STATE_MACHINE_TYPE_NESTED);
+	mantle_low_hub->add_node("LH", build_mantle_leaf("ALS_N_Mantle_1m_LH"));
+	mantle_low_hub->add_node("RH", build_mantle_leaf("ALS_N_Mantle_1m_RH"));
+	{
+		Vector<StringName> lh_rh = { "LH", "RH" };
+		connect_all_pairs(mantle_low_hub, lh_rh, 0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE);
+	}
+	root->add_node("MantleLow", mantle_low_hub);
+	root->add_node("MantleHigh", wrap_with_time_scale(build_mantle_leaf("ALS_N_Mantle_2m")));
 
 	Vector<StringName> getup_states = { "Front", "Back" };
 	Vector<StringName> getup_clips = { "ALS_CLF_GetUp_Front", "ALS_CLF_GetUp_Back" };
@@ -606,8 +773,10 @@ Ref<AnimationNodeStateMachine> build_root() {
 	// PoseSnapshot node equivalent, so that step can't live in this graph).
 	root->add_node("Ragdoll", leaf("ALS_Flail"));
 
-	root->add_node("LandLight", leaf("ALS_N_Land_Light"));
-	root->add_node("LandHeavy", leaf("ALS_N_Land_Heavy"));
+	// NEW: real ALS continuous Land_Light -> Land_Heavy blend (byte-exact
+	// AlphaScaleBiasClamp on the actual TwoWayBlend node), replacing the
+	// old discrete two-state LandLight/LandHeavy choice.
+	root->add_node("Land", build_land_blend_space());
 	root->add_node("LandRoll", leaf("ALS_N_LandRoll_F"));
 
 	// airborne states are entered/exited by our own per-frame motion
@@ -630,8 +799,7 @@ Ref<AnimationNodeStateMachine> build_root() {
 	connect_both_ways(root, "Fall", "Ragdoll", 0.1f, AnimationNodeStateMachineTransition::SWITCH_MODE_IMMEDIATE);
 
 	// true one-shots: manual travel in, automatic return once the clip ends
-	connect_one_shot(root, "StanceMachine", "LandLight", 0.15f);
-	connect_one_shot(root, "StanceMachine", "LandHeavy", 0.2f);
+	connect_one_shot(root, "StanceMachine", "Land", 0.15f);
 	connect_one_shot(root, "StanceMachine", "LandRoll", 0.15f);
 	connect_one_shot(root, "StanceMachine", "MantleLow", 0.2f);
 	connect_one_shot(root, "StanceMachine", "MantleHigh", 0.25f);
@@ -669,14 +837,14 @@ Ref<AnimationNodeBlendTree> build_final_root() {
 	Ref<AnimationNodeSub2> lean_sub;
 	lean_sub.instantiate();
 	bt->add_node("LeanDelta", lean_sub);
-	bt->connect_node("LeanDelta", 0, "LeanSource");
-	bt->connect_node("LeanDelta", 1, "LeanPoseRef");
+	connect_checked(bt, __LINE__, "LeanDelta", 0, "LeanSource");
+	connect_checked(bt, __LINE__, "LeanDelta", 1, "LeanPoseRef");
 
 	Ref<AnimationNodeAdd2> lean_add;
 	lean_add.instantiate();
 	bt->add_node("LeanAdd", lean_add);
-	bt->connect_node("LeanAdd", 0, "Locomotion");
-	bt->connect_node("LeanAdd", 1, "LeanDelta");
+	connect_checked(bt, __LINE__, "LeanAdd", 0, "Locomotion");
+	connect_checked(bt, __LINE__, "LeanAdd", 1, "LeanDelta");
 
 	// ---- Look ----
 	bt->add_node("LookSource", build_look_blend_space());
@@ -684,14 +852,14 @@ Ref<AnimationNodeBlendTree> build_final_root() {
 	Ref<AnimationNodeSub2> look_sub;
 	look_sub.instantiate();
 	bt->add_node("LookDelta", look_sub);
-	bt->connect_node("LookDelta", 0, "LookSource");
-	bt->connect_node("LookDelta", 1, "LookPoseRef");
+	connect_checked(bt, __LINE__, "LookDelta", 0, "LookSource");
+	connect_checked(bt, __LINE__, "LookDelta", 1, "LookPoseRef");
 
 	Ref<AnimationNodeAdd2> look_add;
 	look_add.instantiate();
 	bt->add_node("LookAdd", look_add);
-	bt->connect_node("LookAdd", 0, "LeanAdd");
-	bt->connect_node("LookAdd", 1, "LookDelta");
+	connect_checked(bt, __LINE__, "LookAdd", 0, "LeanAdd");
+	connect_checked(bt, __LINE__, "LookAdd", 1, "LookDelta");
 
 	// ---- Pivot ----
 	bt->add_node("PivotSource", build_pivot_blend_space());
@@ -703,19 +871,39 @@ Ref<AnimationNodeBlendTree> build_final_root() {
 	Ref<AnimationNodeSub2> pivot_sub;
 	pivot_sub.instantiate();
 	bt->add_node("PivotDelta", pivot_sub);
-	bt->connect_node("PivotDelta", 0, "PivotSource");
-	bt->connect_node("PivotDelta", 1, "Locomotion");
+	connect_checked(bt, __LINE__, "PivotDelta", 0, "PivotSource");
+	connect_checked(bt, __LINE__, "PivotDelta", 1, "Locomotion");
 
 	Ref<AnimationNodeAdd2> pivot_add;
 	pivot_add.instantiate();
 	bt->add_node("PivotAdd", pivot_add);
-	bt->connect_node("PivotAdd", 0, "LookAdd");
-	bt->connect_node("PivotAdd", 1, "PivotDelta");
+	connect_checked(bt, __LINE__, "PivotAdd", 0, "LookAdd");
+	connect_checked(bt, __LINE__, "PivotAdd", 1, "PivotDelta");
 
-	bt->connect_node("output", 0, "PivotAdd");
+	// ---- Falling lean ----
+	// NEW: real ALS directional lean while airborne - same Sub2/Add2
+	// pattern as Lean above, using the dedicated Falling_LeanPose_0 as the
+	// neutral reference (a real neutral clip exists for this one, unlike
+	// Pivot). Driven by AnimationDriver::set_fall_lean(), fed from
+	// PlayerController's horizontal air velocity direction - gated to 0 by
+	// alpha whenever grounded, so this has no effect outside Fall/Jump.
+	bt->add_node("FallLeanSource", build_falling_lean_blend_space());
+	bt->add_node("FallLeanPoseRef", leaf("ALS_N_Falling_LeanPose_0"));
+	Ref<AnimationNodeSub2> fall_lean_sub;
+	fall_lean_sub.instantiate();
+	bt->add_node("FallLeanDelta", fall_lean_sub);
+	connect_checked(bt, __LINE__, "FallLeanDelta", 0, "FallLeanSource");
+	connect_checked(bt, __LINE__, "FallLeanDelta", 1, "FallLeanPoseRef");
+
+	Ref<AnimationNodeAdd2> fall_lean_add;
+	fall_lean_add.instantiate();
+	bt->add_node("FallLeanAdd", fall_lean_add);
+	connect_checked(bt, __LINE__, "FallLeanAdd", 0, "PivotAdd");
+	connect_checked(bt, __LINE__, "FallLeanAdd", 1, "FallLeanDelta");
+
+	connect_checked(bt, __LINE__, "output", 0, "FallLeanAdd");
 	return bt;
 }
-
 
 void AnimationTreeBuilder::configure(AnimationTree *p_tree) {
 	if (!p_tree) {

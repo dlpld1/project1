@@ -4,6 +4,8 @@
 #include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
 #include "core/templates/local_vector.h"
+#include "scene/resources/3d/world_3d.h"
+#include "servers/physics_3d/physics_server_3d.h"
 
 namespace {
 // Full double precision, truncated to float on use - identical precision to
@@ -70,7 +72,7 @@ void PlayerController::_bind_methods() {
 	BF(head_look_max_deg, 0, 120)
 	BF(lean_amount_deg, 0, 45) // real visible degrees now - code divides for chain compounding internally
 	BF(lean_smoothing, 1, 30)
-	BF(spine_look_smoothing, 1, 300)
+	BF(spine_look_smoothing, 1, 40) // real interp-speed scale now, not the old 0-300 deg/sec range
 	BF(forward_lean_amount_deg, -45, 45) // real visible degrees now, same reason as lean_amount_deg
 	BF(lean_alpha_in_speed_forward, 1, 40)
 	BF(lean_alpha_in_speed_strafe, 1, 40)
@@ -78,9 +80,14 @@ void PlayerController::_bind_methods() {
 	BF(lean_alpha_out_speed, 0.2, 10)
 
 	ADD_GROUP("Mantle", "");
-	BF(mantle_min_height, 0.1, 2)
-	BF(mantle_low_max_height, 0.5, 3)
-	BF(mantle_high_max_height, 1, 4)
+	BF(mantle_falling_min_height, 0.1, 2)
+	BF(mantle_falling_low_max_height, 0.5, 3)
+	BF(mantle_falling_max_height, 0.5, 4)
+	BF(mantle_automatic_min_height, 0.1, 2)
+	BF(mantle_automatic_max_height, 0.2, 3)
+	BF(mantle_grounded_min_height, 0.1, 2)
+	BF(mantle_grounded_low_max_height, 0.5, 3)
+	BF(mantle_grounded_max_height, 0.5, 4)
 
 	ADD_GROUP("Landing", "");
 	BF(land_heavy_fall_speed, 1, 30)
@@ -121,6 +128,21 @@ void PlayerController::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "rotation_mode", PROPERTY_HINT_ENUM,
 						 "Velocity Direction,Looking Direction"),
 			"set_rotation_mode", "get_rotation_mode");
+	ClassDB::bind_method(D_METHOD("get_wants_mantle"), &PlayerController::get_wants_mantle);
+	ClassDB::bind_method(D_METHOD("set_wants_mantle", "wants"), &PlayerController::set_wants_mantle);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "wants_mantle"), "set_wants_mantle", "get_wants_mantle");
+	ClassDB::bind_method(D_METHOD("get_debug_anim_log"), &PlayerController::get_debug_anim_log);
+	ClassDB::bind_method(D_METHOD("set_debug_anim_log", "on"), &PlayerController::set_debug_anim_log);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "debug_anim_log"), "set_debug_anim_log", "get_debug_anim_log");
+	ClassDB::bind_method(D_METHOD("get_debug_foot_ik_off"), &PlayerController::get_debug_foot_ik_off);
+	ClassDB::bind_method(D_METHOD("set_debug_foot_ik_off", "off"), &PlayerController::set_debug_foot_ik_off);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "debug_foot_ik_off"), "set_debug_foot_ik_off", "get_debug_foot_ik_off");
+	// NEW: real ALS movement model selector - see MovementModel enum comment.
+	ClassDB::bind_method(D_METHOD("get_movement_model"), &PlayerController::get_movement_model);
+	ClassDB::bind_method(D_METHOD("set_movement_model", "model"), &PlayerController::set_movement_model);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "movement_model", PROPERTY_HINT_ENUM,
+						 "Normal,Responsive,Sluggish"),
+			"set_movement_model", "get_movement_model");
 	// NOTE: turn_trigger_deg (the body-turn threshold) and
 	// head_look_clamp_deg (the spine-lead threshold) are bound further
 	// down in the Animation group, same as before - reused rather than
@@ -220,7 +242,7 @@ void PlayerController::_on_ready() {
 
 		_anim_tree->set_active(true);
 		_anim_driver.bind(_anim_tree);
-		_anim_driver.set_gait_speeds(_walk_speed, _run_speed);
+		_anim_driver.set_gait_speeds(_walk_speed, _run_speed, _crouch_speed);
 	}
 
 	if (!_mantle_forward_path.is_empty()) {
@@ -260,7 +282,7 @@ void PlayerController::_on_ready() {
 	// two-bone IK solve is fighting the animated hip/leg pose on this rig.
 	// Re-enable once diagnosed.
 	if (_look_ik) {
-		_look_ik->set_foot_ik_enabled(true);
+		_look_ik->set_foot_ik_enabled(!_debug_foot_ik_off);
 		_look_ik->set_self_rid(get_rid());
 		_look_ik->set_ground_collision_mask(2);
 		// CHANGED: these were hardcoded absolute meters (0.25/1.0), tuned
@@ -326,7 +348,11 @@ PlayerController::InputFrame PlayerController::_sample_input(Input *p_inp) const
 // mantle onto anything walkable at the right height even if there's no room
 // to stand once up there. If you get false-positive mantles, add a third
 // raycast checking clearance above the ledge point before accepting it.
-bool PlayerController::_update_mantle_probe(MotionState &r_mantle_state) const {
+// NEW: takes the trace context - real ALS has three distinct profiles
+// (Grounded/Automatic/Falling) with different min/max ledge heights, not
+// one shared set. See the _mantle_* fields in the header for the real
+// byte-exact values and which context each represents.
+bool PlayerController::_update_mantle_probe(MantleContext p_context, MotionState &r_mantle_state) {
 	if (!_mantle_forward || !_mantle_ledge) {
 		return false;
 	}
@@ -334,10 +360,33 @@ bool PlayerController::_update_mantle_probe(MotionState &r_mantle_state) const {
 		return false;
 	}
 
+	float min_height, low_max_height, max_height;
+	switch (p_context) {
+		case MantleContext::AUTOMATIC:
+			min_height = _mantle_automatic_min_height;
+			max_height = _mantle_automatic_max_height;
+			// Automatic never reaches High in real ALS (0.8m ceiling is
+			// below the 1.25m split) - collapse Low/High so the High
+			// branch below can't fire.
+			low_max_height = _mantle_automatic_max_height;
+			break;
+		case MantleContext::GROUNDED:
+			min_height = _mantle_grounded_min_height;
+			low_max_height = _mantle_grounded_low_max_height;
+			max_height = _mantle_grounded_max_height;
+			break;
+		case MantleContext::FALLING:
+		default:
+			min_height = _mantle_falling_min_height;
+			low_max_height = _mantle_falling_low_max_height;
+			max_height = _mantle_falling_max_height;
+			break;
+	}
+
 	const Vector3 wall_point = _mantle_forward->get_collision_point();
 	const Vector3 feet = get_global_position();
 
-	const Vector3 probe_origin = wall_point + Vector3(0.0f, _mantle_high_max_height + 0.3f, 0.0f);
+	const Vector3 probe_origin = wall_point + Vector3(0.0f, max_height + 0.3f, 0.0f);
 	_mantle_ledge->set_global_position(probe_origin);
 	_mantle_ledge->force_raycast_update();
 
@@ -346,18 +395,141 @@ bool PlayerController::_update_mantle_probe(MotionState &r_mantle_state) const {
 	}
 
 	const float ledge_height = _mantle_ledge->get_collision_point().y - feet.y;
-	if (ledge_height < _mantle_min_height) {
+	if (ledge_height < min_height) {
 		return false; // low enough to just walk over, don't hijack it
 	}
-	if (ledge_height <= _mantle_low_max_height) {
-		r_mantle_state = MotionState::MANTLE_LOW;
+	if (ledge_height > max_height) {
+		return false; // too tall for this context
+	}
+	r_mantle_state = (ledge_height <= low_max_height) ? MotionState::MANTLE_LOW : MotionState::MANTLE_HIGH;
+
+	// Real ALS MapRangeClamped(MantleHeight, LowHeight, HighHeight,
+	// LowStartPosition, HighStartPosition) -> seconds into the clip to start at.
+	const bool is_high = (r_mantle_state == MotionState::MANTLE_HIGH);
+	const float h_min = is_high ? MANTLE_HIGH_HEIGHT_MIN : MANTLE_LOW_HEIGHT_MIN;
+	const float h_max = is_high ? MANTLE_HIGH_HEIGHT_MAX : MANTLE_LOW_HEIGHT_MAX;
+	const float s_min = is_high ? MANTLE_HIGH_START_AT_MIN : MANTLE_LOW_START_AT_MIN;
+	const float s_max = is_high ? MANTLE_HIGH_START_AT_MAX : MANTLE_LOW_START_AT_MAX;
+	const float height_t = CLAMP((ledge_height - h_min) / (h_max - h_min), 0.0f, 1.0f);
+	_mantle_start_position_s = Math::lerp(s_min, s_max, height_t);
+	_mantle_play_rate = is_high ? MANTLE_HIGH_PLAY_RATE : MANTLE_LOW_PLAY_RATE;
+
+	// NEW: capture the ACTUAL start offset, expressed relative to the
+	// target's yaw (matching ALS's MakeRelativeTransform), not raw world
+	// position - see _apply_mantle_correction for how this combines with
+	// the ANIMATED offset (MANTLE_ANIM_START_FORWARD/DOWN).
+	const Vector3 ledge_wall_normal = _mantle_forward->get_collision_normal();
+	_mantle_target_pos = _mantle_ledge->get_collision_point() + ledge_wall_normal * 0.1f;
+	// _yaw_deg_from_forward(dir) expects the desired FORWARD vector; we
+	// want to end up facing away from the wall, i.e. forward = -ledge_wall_normal.
+	_mantle_target_yaw = Math::deg_to_rad(_yaw_deg_from_forward(-ledge_wall_normal));
+
+	const Vector3 world_delta = feet - _mantle_target_pos;
+	const float cos_y = Math::cos(-_mantle_target_yaw);
+	const float sin_y = Math::sin(-_mantle_target_yaw);
+	_mantle_actual_offset = Vector3(
+			world_delta.x * cos_y - world_delta.z * sin_y,
+			world_delta.y,
+			world_delta.x * sin_y + world_delta.z * cos_y);
+	_mantle_actual_offset_yaw = _mesh_yaw - _mantle_target_yaw;
+	_mantle_elapsed = 0.0f;
+	return true;
+}
+
+// NEW: real ALS CalculateLandPrediction, traced from the AnimBP:
+//   - only while falling faster than 2 m/s (FallSpeed < -200 cm/s), else 0
+//   - direction = normalize(Vx, clamp(Vz, -4000..-200), Vy)
+//   - distance  = MapRangeClamped(Vz, 0..-4000 -> 50..2000 cm)
+//   - capsule sweep (the character's own radius / half-height) along it
+//   - on a WALKABLE hit: curve(hit fraction) x (1 - Mask_LandPrediction)
+// Mask_LandPrediction (set by the JumpWalk/JumpRun clips for the first half of
+// the jump, then ramping off) is not applied: there is no per-clip curve read on
+// this path, and the speed gate already keeps the prediction off right after
+// take-off (the character is still rising).
+float PlayerController::_calculate_land_prediction() {
+	if (!_col || !_cap) {
+		return 0.0f;
+	}
+	const Vector3 vel = get_velocity();
+	const float fall_cms = vel.y * 100.0f;
+	if (!(fall_cms < -200.0f)) {
+		return 0.0f;
+	}
+	const Vector3 dir = Vector3(vel.x, CLAMP(vel.y, -40.0f, -2.0f), vel.z).normalized();
+	const float dist_t = CLAMP(fall_cms / -4000.0f, 0.0f, 1.0f);
+	const float dist = (50.0f + dist_t * (2000.0f - 50.0f)) * 0.01f; // cm -> m
+
+	Ref<World3D> world = get_world_3d();
+	if (world.is_null()) {
+		return 0.0f;
+	}
+	PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
+	if (!space) {
+		return 0.0f;
+	}
+	PhysicsDirectSpaceState3D::ShapeParameters params;
+	params.shape_rid = _cap->get_rid();
+	params.transform = _col->get_global_transform();
+	params.motion = dir * dist;
+	params.collision_mask = get_collision_mask();
+	params.exclude.insert(get_rid());
+
+	real_t safe = 1.0, unsafe = 1.0;
+	// FIXED: no rest-info argument - Jolt Physics rejects it with an error on EVERY call
+	// ("Providing rest info as part of cast_motion is not supported when using Jolt").
+	if (!space->cast_motion(params, safe, unsafe) || unsafe >= 1.0) {
+		return 0.0f; // nothing in range
+	}
+	// IsWalkable: with no rest info to read a normal from, probe the surface under the first
+	// contact with a short downward ray. No ground within reach below the contact point means
+	// the capsule touched something at its side (a wall) -> not walkable.
+	const Vector3 contact_center = params.transform.origin + params.motion * (float)unsafe;
+	const float half_h = _cap->get_height() * 0.5f * _col->get_global_transform().basis.get_scale().y;
+	PhysicsDirectSpaceState3D::RayParameters ray;
+	ray.from = contact_center;
+	ray.to = contact_center - Vector3(0.0f, half_h + 0.15f, 0.0f);
+	ray.collision_mask = get_collision_mask();
+	ray.exclude.insert(get_rid());
+	PhysicsDirectSpaceState3D::RayResult ray_hit;
+	if (!space->intersect_ray(ray, ray_hit) || ray_hit.normal.y < Math::cos(get_floor_max_angle())) {
+		return 0.0f;
+	}
+	return CLAMP(_eval_rotation_curve((float)unsafe, LAND_PREDICTION_CURVE, 2), 0.0f, 1.0f);
+}
+
+void PlayerController::set_debug_foot_ik_off(bool v) {
+	_debug_foot_ik_off = v;
+	if (_look_ik) {
+		_look_ik->set_foot_ik_enabled(!v);
+	}
+}
+
+// NEW: real ALS CanSprint, traced from ALS_Base_CharacterBP:
+//   no movement input            -> false
+//   Aiming                       -> false
+//   VelocityDirection            -> MovementInputAmount > 0.9
+//   LookingDirection             -> MovementInputAmount > 0.9 AND
+//                                   |delta yaw(acceleration direction, control rotation)| < 50 deg
+// The previous rule (forward > 2 x sideways, measured in the MESH's frame) flapped
+// between Run and Sprint every few frames while the body was still turning during a
+// quick direction change - each flip re-entered the sprint state, which is the
+// "animation freezes / laggy when I change direction" bug.
+bool PlayerController::_can_sprint() const {
+	if (!_has_move_input || _aiming) {
+		return false;
+	}
+	if (_move_input_amount <= 0.9f) {
+		return false;
+	}
+	if (_rotation_mode == RotationMode::VELOCITY_DIRECTION || !_camera_pivot) {
 		return true;
 	}
-	if (ledge_height <= _mantle_high_max_height) {
-		r_mantle_state = MotionState::MANTLE_HIGH;
-		return true;
-	}
-	return false; // too tall
+	// Same basis the movement code builds the wish direction from.
+	const Basis facing(Vector3::UP, _move_yaw);
+	const Vector3 accel = facing.xform(Vector3(_move_input_local.x, 0.0f, -_move_input_local.y));
+	const float accel_yaw = _yaw_deg_from_forward(accel);
+	const float cam_yaw = _yaw_deg_from_forward(-_camera_pivot->get_global_transform().basis.get_column(2));
+	return Math::abs(angle_difference_deg(cam_yaw, accel_yaw)) < 50.0f;
 }
 
 // ── turn-in-place trigger ─────────────────────────────────────────────────────
@@ -439,8 +611,23 @@ void PlayerController::_on_physics_process(double p_dt) {
 	// while a one-shot (mantle/get-up/turn-in-place) owns the body, root
 	// motion drives everything and normal input is ignored entirely
 	if (_one_shot_active) {
-		_apply_root_motion(dt);
+		// NEW: real ALS mantle sets the transform directly (see
+		// _apply_mantle_correction) rather than being root-motion-driven
+		// like the other one-shots.
+		if (_one_shot_state == MotionState::MANTLE_LOW || _one_shot_state == MotionState::MANTLE_HIGH) {
+			_apply_mantle_correction(dt, _one_shot_state == MotionState::MANTLE_HIGH);
+		} else {
+			_apply_root_motion(dt);
+		}
 		if (!_anim_driver.is_current_motion(_one_shot_state)) {
+			// NEW: confirmed via MantleEnd's real graph (Ctrl+C text
+			// export) - it does exactly one thing, force
+			// CharacterMovement->SetMovementMode(MOVE_Walking). Godot's
+			// CharacterBody3D has no discrete movement-mode enum to reset,
+			// and normal move_and_slide()-driven movement already resumes
+			// automatically once _one_shot_active clears below - so this
+			// is confirmed real ALS behavior with nothing left to port,
+			// not an overlooked gap.
 			_one_shot_active = false;
 		}
 		return;
@@ -450,6 +637,8 @@ void PlayerController::_on_physics_process(double p_dt) {
 	// NEW: cached once per tick, before anything below reads it - see the
 	// fix notes on the 0.04 velocity-threshold flicker bug.
 	_has_move_input = (f.fwd * f.fwd + f.right * f.right) > 0.0001f;
+	_move_input_amount = CLAMP(Math::sqrt(f.fwd * f.fwd + f.right * f.right), 0.0f, 1.0f);
+	_move_input_local = Vector2(f.right, f.fwd);
 	Vector3 vel = get_velocity();
 
 	const bool was_grounded = _on_ground;
@@ -457,7 +646,14 @@ void PlayerController::_on_physics_process(double p_dt) {
 	if (_on_ground) {
 		_coyote_timer = _coyote_time;
 		if (!was_grounded) {
-			_land_heavy = Math::abs(vel.y) > _land_heavy_fall_speed;
+			// NEW: real ALS Land_Light/Land_Heavy blend - byte-exact from
+			// the actual AnimGraph's TwoWayBlend AlphaScaleBiasClamp
+			// (bMapRange=true, InRange 750-1500 cm/s, OutRange 0.0-0.75 -
+			// note it's capped at 0.75, never reaching pure Heavy). This
+			// replaces the old discrete "_land_heavy" boolean threshold -
+			// see LAND_SPEED_IN_MIN/MAX/OUT_MAX below.
+			const float t = CLAMP((Math::abs(vel.y) - LAND_SPEED_IN_MIN) / (LAND_SPEED_IN_MAX - LAND_SPEED_IN_MIN), 0.0f, 1.0f);
+			_land_speed_ratio = t * LAND_SPEED_OUT_MAX;
 			_land_timer = 0.2f;
 			emit_signal("landed");
 		}
@@ -567,9 +763,17 @@ void PlayerController::_on_physics_process(double p_dt) {
 	_move_horizontal(dt, wish, move_speed, vel);
 	_handle_jump(vel);
 
+	// NEW: advance real foot-phase tracking (see GaitFootTiming) - must run
+	// after _move_horizontal so vel reflects this tick's actual speed.
+	if (_on_ground) {
+		const float speed_xz = Math::sqrt(vel.x * vel.x + vel.z * vel.z);
+		_advance_gait_phase(dt, speed_xz);
+	}
+
 	set_velocity(vel);
 	move_and_slide();
-	const LocomotionFrame frame = _resolve_motion_state(vel);
+	LocomotionFrame frame = _resolve_motion_state(vel); // non-const: mesh_scale is filled in below
+	frame.mesh_scale = _mesh_root ? _mesh_root->get_global_transform().basis.get_scale().y : 1.0f;
 	_cached_frame_stance = frame.stance;
 	_cached_frame_motion = frame.motion;
 	_anim_driver.update(frame, dt);
@@ -667,6 +871,52 @@ float PlayerController::_get_mapped_speed(float p_speed_xz) const {
 	return 2.0f + (p_speed_xz - _run_speed) / MAX(_sprint_speed - _run_speed, 0.0001f);
 }
 
+// NEW: advances _gait_phase using whichever gait's real cycle length
+// currently applies (by the same speed thresholds _get_mapped_speed uses),
+// freezing while essentially stopped rather than resetting to 0 - a real
+// planted foot stays where it is when you stop, it doesn't teleport back
+// to the start of the cycle.
+void PlayerController::_advance_gait_phase(float p_dt, float p_speed_xz) {
+	if (p_speed_xz < 0.05f) {
+		return; // frozen - keep whatever phase we last had
+	}
+	float cycle_length;
+	if (p_speed_xz <= _walk_speed) {
+		cycle_length = WALK_FOOT_TIMING.cycle_length_s;
+	} else if (p_speed_xz <= _run_speed) {
+		cycle_length = RUN_FOOT_TIMING.cycle_length_s;
+	} else {
+		cycle_length = SPRINT_FOOT_TIMING.cycle_length_s;
+	}
+	_gait_phase = Math::fmod(_gait_phase + p_dt / MAX(cycle_length, 0.0001f), 1.0f);
+}
+
+// NEW: true if the LEFT foot is the currently-planted/trailing foot per
+// _gait_phase and the real marker timing for whichever gait _gait_phase was
+// last advanced under. Since _gait_phase itself doesn't remember which
+// gait it was advanced under between calls, this re-derives it from
+// current speed - fine in practice since this is only queried right at a
+// stop, where current speed still reflects the gait you were just in.
+bool PlayerController::_left_foot_down() const {
+	const Vector3 v = get_velocity();
+	const float speed_xz = Math::sqrt(v.x * v.x + v.z * v.z);
+	GaitFootTiming timing;
+	if (speed_xz <= _walk_speed) {
+		timing = WALK_FOOT_TIMING;
+	} else if (speed_xz <= _run_speed) {
+		timing = RUN_FOOT_TIMING;
+	} else {
+		timing = SPRINT_FOOT_TIMING;
+	}
+	// Left is "down" (weight-bearing/trailing) from its own marker until
+	// the Right marker; Right is down from its marker around to the next
+	// Left (wrapping).
+	if (timing.left_norm <= timing.right_norm) {
+		return _gait_phase >= timing.left_norm && _gait_phase < timing.right_norm;
+	}
+	return _gait_phase >= timing.left_norm || _gait_phase < timing.right_norm;
+}
+
 // NEW: real cubic Hermite (via Bezier) evaluation, ported from Unreal's
 // FRichCurve::Eval for RCIM_Cubic keys - NOT a lerp. Matches Unreal's own
 // formula: tangents are scaled by (segment length / 3) to form Bezier
@@ -721,9 +971,25 @@ void PlayerController::_move_horizontal(float p_dt, const Vector3 &p_wish,
 	if (_on_ground) {
 		const float speed_xz = Math::sqrt(r_vel.x * r_vel.x + r_vel.z * r_vel.z);
 		const float mapped = _get_mapped_speed(speed_xz);
-		accel = _eval_movement_curve(mapped, ACCEL_CURVE, 5);
-		decel = _eval_movement_curve(mapped, DECEL_CURVE, 4);
-		friction = _eval_movement_curve(mapped, FRICTION_CURVE, 4);
+		// NEW: dispatch by movement model - see MovementModel enum comment.
+		switch (_movement_model) {
+			case MovementModel::RESPONSIVE:
+				accel = _eval_rotation_curve(mapped, RESPONSIVE_ACCEL_CURVE, 4);
+				decel = _eval_rotation_curve(mapped, RESPONSIVE_DECEL_CURVE, 4);
+				friction = _eval_rotation_curve(mapped, RESPONSIVE_FRICTION_CURVE, 4);
+				break;
+			case MovementModel::SLUGGISH:
+				accel = _eval_rotation_curve(mapped, SLUGGISH_ACCEL_CURVE, 4);
+				decel = _eval_rotation_curve(mapped, SLUGGISH_DECEL_CURVE, 4);
+				friction = _eval_rotation_curve(mapped, SLUGGISH_FRICTION_CURVE, 4);
+				break;
+			case MovementModel::NORMAL:
+			default:
+				accel = _eval_movement_curve(mapped, ACCEL_CURVE, 5);
+				decel = _eval_movement_curve(mapped, DECEL_CURVE, 4);
+				friction = _eval_movement_curve(mapped, FRICTION_CURVE, 4);
+				break;
+		}
 	}
 
 	const Vector3 wish_dir = p_wish.length_squared() > 0.0001f ? p_wish.normalized() : Vector3();
@@ -846,6 +1112,11 @@ void PlayerController::_rotate_mesh(float p_dt) {
 
 	const float diff_deg = have_target ? angle_difference_deg(body_yaw_deg, target_yaw_deg) : 0.0f;
 
+	// How many degrees the mesh actually turns THIS frame - needed both to
+	// apply the rotation below and later (turn-rate lean contribution), so
+	// it has to live outside the moving/idle branches, not just inside one
+	// of them.
+	float step_deg = 0.0f;
 	if (moving) {
 		// NEW: real ALS RInterpTo-style turn, using the NormalRotation
 		// curve evaluated at the current mapped speed - replaces the old
@@ -857,9 +1128,22 @@ void PlayerController::_rotate_mesh(float p_dt) {
 		const Vector3 v = get_velocity();
 		const float speed_xz = Math::sqrt(v.x * v.x + v.z * v.z);
 		const float mapped = _get_mapped_speed(speed_xz);
-		const float interp_speed = _eval_rotation_curve(mapped, ROTATION_CURVE, 4);
+		// NEW: dispatch by movement model - see MovementModel enum comment.
+		float interp_speed;
+		switch (_movement_model) {
+			case MovementModel::RESPONSIVE:
+				interp_speed = _eval_rotation_curve(mapped, RESPONSIVE_ROTATION_CURVE, 4);
+				break;
+			case MovementModel::SLUGGISH:
+				interp_speed = _eval_rotation_curve(mapped, SLUGGISH_ROTATION_CURVE, 4);
+				break;
+			case MovementModel::NORMAL:
+			default:
+				interp_speed = _eval_rotation_curve(mapped, ROTATION_CURVE, 4);
+				break;
+		}
 		const float t = CLAMP(interp_speed * p_dt, 0.0f, 1.0f);
-		_mesh_yaw += Math::deg_to_rad(diff_deg) * t;
+		step_deg = diff_deg * t;
 	} else {
 		// Idle keeps the existing threshold+lag system - see the ROTATION_CURVE
 		// comment in the header for why (ALS pairs its idle value with a
@@ -867,9 +1151,9 @@ void PlayerController::_rotate_mesh(float p_dt) {
 		const float turn_speed_deg_s = _mesh_turn_speed;
 		const float max_step_deg = turn_speed_deg_s * p_dt;
 		// Clamp, don't lerp - this is the actual anti-overshoot guarantee.
-		const float step_deg = CLAMP(diff_deg, -max_step_deg, max_step_deg);
-		_mesh_yaw += Math::deg_to_rad(step_deg);
+		step_deg = CLAMP(diff_deg, -max_step_deg, max_step_deg);
 	}
+	_mesh_yaw += Math::deg_to_rad(step_deg);
 	_mesh_root->set_rotation(Vector3(0.0f, _mesh_yaw, 0.0f));
 
 	// NEW (Rotation Mode): head/spine look-follow must always track the
@@ -997,18 +1281,66 @@ void PlayerController::_rotate_mesh(float p_dt) {
 		// threshold behavior itself changed. Since the body now maintains
 		// a constant lag of _turn_trigger_deg (much larger than the
 		// spine's own _spine_look_clamp_deg) for as long as it's actively
-		// following, camera_diff_deg naturally stays saturated at the
-		// spine's clamp for that whole duration - the plain CLAMP below
-		// already gives "stays at the threshold when I go over it" for
-		// free, no special-case pin state needed anymore. It only eases
-		// back toward neutral once the body actually stops following
-		// (divergence drops back under _turn_trigger_deg).
-		const float spine_target_deg = CLAMP(camera_diff_deg, -_spine_look_clamp_deg, _spine_look_clamp_deg);
+		// following, smoothed_camera_diff_deg (below) naturally stays
+		// saturated at the spine's clamp for that whole duration - the
+		// plain CLAMP below already gives "stays at the threshold when I
+		// go over it" for free, no special-case pin state needed anymore.
+		// It only eases back toward neutral once the body actually stops
+		// following (divergence drops back under _turn_trigger_deg).
+		// NEW: real ALS smooths the ROTATION itself (RInterpTo on the raw
+		// camera yaw, byte-exact SmoothedAimingRotationInterpSpeed=10.0
+		// from the AnimBP's CDO) and THEN computes the angle from that -
+		// not the angle directly. This matters specifically when the BODY
+		// snaps/turns quickly while the aim direction itself is changing
+		// slowly: smoothing the angle directly re-couples it to every body
+		// yaw change immediately, while smoothing the rotation first keeps
+		// it independent. The previous version here had no smoothing at
+		// all (a hard instantaneous snap to spine_target_deg) - this
+		// replaces that, not just refines it.
+		const float smooth_t = CLAMP(p_dt * _spine_look_smoothing, 0.0f, 1.0f);
+		_smoothed_camera_yaw_deg = Math::rad_to_deg(Math::lerp_angle(
+				Math::deg_to_rad(_smoothed_camera_yaw_deg), Math::deg_to_rad(camera_yaw_deg), smooth_t));
+		const float smoothed_camera_diff_deg = angle_difference_deg(Math::rad_to_deg(_mesh_yaw), _smoothed_camera_yaw_deg);
+		const float spine_target_deg = CLAMP(smoothed_camera_diff_deg, -_spine_look_clamp_deg, _spine_look_clamp_deg);
 		if (speed_xz < 0.05f) {
 			_current_spine_look_deg = 0.0f;
 		} else {
 			_current_spine_look_deg = spine_target_deg;
 		}
+
+		// NEW: real ALS horizontal look-sweep scrub (ForwardYawTime's
+		// formula: MapRangeClamped(yaw, -180, 180, 0, 1)), reusing the
+		// SAME smoothed yaw as the spine-look fix just above - both
+		// ultimately come from the same SmoothedAimingAngle concept in
+		// real ALS. See AnimationDriver::set_look_yaw_time for the
+		// wrap-avoidance simplification this makes.
+		//
+		// NEW: real ALS actually switches between TWO sources for this,
+		// confirmed from the AnimBP's own top-level state machine (its
+		// transition condition literally reads RotationMode): camera-based
+		// while LOOKING_DIRECTION, movement-INPUT-based while
+		// VELOCITY_DIRECTION (so the spine/look anticipates where you're
+		// about to move, not where the camera happens to point). Reuses
+		// _move_yaw (the existing world-space input-direction yaw) and the
+		// same smooth-then-derive-angle technique, with its own real
+		// interp speed (InputYawOffsetInterpSpeed = 8.0, byte-exact).
+		// Falls back to neutral (0.5, dead-center pose) with no input at
+		// all, matching the real "No Input" sub-state.
+		float look_yaw_time;
+		if (_rotation_mode == RotationMode::VELOCITY_DIRECTION) {
+			if (_has_move_input) {
+				const float input_smooth_t = CLAMP(p_dt * 8.0f, 0.0f, 1.0f); // InputYawOffsetInterpSpeed
+				_smoothed_input_yaw_deg = Math::rad_to_deg(Math::lerp_angle(
+						Math::deg_to_rad(_smoothed_input_yaw_deg), _move_yaw, input_smooth_t));
+				const float input_diff_deg = angle_difference_deg(Math::rad_to_deg(_mesh_yaw), _smoothed_input_yaw_deg);
+				look_yaw_time = CLAMP((input_diff_deg + 180.0f) / 360.0f, 0.0f, 1.0f);
+			} else {
+				look_yaw_time = 0.5f; // real ALS's "No Input" neutral pose
+			}
+		} else {
+			look_yaw_time = CLAMP((smoothed_camera_diff_deg + 180.0f) / 360.0f, 0.0f, 1.0f);
+		}
+		_anim_driver.set_look_yaw_time(look_yaw_time);
 
 		// NEW: ALS-style Orientation Warping correction. Investigation
 		// across many sprint-stop tests (including with camera held
@@ -1078,6 +1410,86 @@ void PlayerController::_rotate_mesh(float p_dt) {
 	}
 }
 
+// NEW: real ALS mantle, now fully traced (not approximated) from the actual
+// MantleUpdate/MantleStart functions via a Ctrl+C text export:
+//   1. AnimatedOffset = a CONSTANT offset relative to the target (0.65m
+//      back, 2.0m down, same rotation as target) - "where the animation
+//      assumes you started".
+//   2. XY+Rotation blend independently from Z blend (ActualOffset toward
+//      AnimatedOffset), each via its own curve-driven alpha.
+//   3. Composite those, then blend the composite AWAY toward the pure
+//      target (zero offset) via PositionAlpha - by curve's end you land
+//      exactly on the ledge with no residual error.
+//   4. A master BlendIn wraps all of that: blends from "just use my real
+//      start offset, no correction at all" toward step 3's result -
+//      prevents a pop right as the mantle begins.
+void PlayerController::_apply_mantle_correction(float p_dt, bool p_high) {
+	// Still consume root motion (even though we don't apply its
+	// translation) so Godot's internal accumulator doesn't drift once the
+	// one-shot ends and normal root-motion consumption resumes elsewhere.
+	(void)_anim_driver.consume_root_motion_position();
+	(void)_anim_driver.consume_root_motion_rotation();
+
+	_mantle_elapsed += p_dt;
+
+	const RotCurveKey *pos_curve = p_high ? MANTLE_HIGH_POSITION_CURVE : MANTLE_LOW_POSITION_CURVE;
+	const RotCurveKey *xy_curve = p_high ? MANTLE_HIGH_XY_CURVE : MANTLE_LOW_XY_CURVE;
+	const RotCurveKey *z_curve = p_high ? MANTLE_HIGH_Z_CURVE : MANTLE_LOW_Z_CURVE;
+	const int pos_count = 4;
+	const int xy_count = 2;
+	const int z_count = p_high ? 3 : 2;
+
+	// CORRECTED (pin-traced from MantleUpdate): the correction curves are
+	// sampled at StartingPosition + Timeline.PlaybackPosition - i.e. in
+	// ANIMATION time, offset by where the montage started - and the timeline
+	// itself runs at PlayRate. The BlendIn track belongs to the timeline, so it
+	// uses timeline time (no start offset). The previous pass sampled all of
+	// them at raw elapsed seconds.
+	const float timeline_t = _mantle_elapsed * _mantle_play_rate;
+	const float anim_t = _mantle_start_position_s + timeline_t;
+	const float pos_alpha = _eval_rotation_curve(anim_t, pos_curve, pos_count);
+	const float xy_alpha = _eval_rotation_curve(anim_t, xy_curve, xy_count);
+	const float z_alpha = _eval_rotation_curve(anim_t, z_curve, z_count);
+	const float blend_in = _eval_rotation_curve(timeline_t, MANTLE_BLEND_IN_CURVE, 2);
+
+	// Animated start offset, target-local (constant: same for Low/High).
+	const Vector3 animated_offset(-MANTLE_ANIM_START_FORWARD, -MANTLE_ANIM_START_DOWN, 0.0f);
+	const float animated_offset_yaw = 0.0f; // same rotation as target
+
+	// Step 1/2: XY+Rotation and Z blend independently (ActualOffset -> AnimatedOffset).
+	const float composite_x = Math::lerp(_mantle_actual_offset.x, animated_offset.x, xy_alpha);
+	const float composite_z = Math::lerp(_mantle_actual_offset.z, animated_offset.z, xy_alpha);
+	const float composite_yaw_rel = Math::lerp_angle(_mantle_actual_offset_yaw, animated_offset_yaw, xy_alpha);
+	const float composite_y = Math::lerp(_mantle_actual_offset.y, animated_offset.y, z_alpha);
+
+	// Step 3: blend the composite offset away toward zero (pure target) via PositionAlpha.
+	const float corrected_x = Math::lerp(composite_x, 0.0f, pos_alpha);
+	const float corrected_y = Math::lerp(composite_y, 0.0f, pos_alpha);
+	const float corrected_z = Math::lerp(composite_z, 0.0f, pos_alpha);
+	const float corrected_yaw_rel = Math::lerp_angle(composite_yaw_rel, 0.0f, pos_alpha);
+
+	// Step 4: master BlendIn - from "just my real offset, uncorrected" to the above.
+	const float raw_x = Math::lerp(_mantle_actual_offset.x, corrected_x, blend_in);
+	const float raw_y = Math::lerp(_mantle_actual_offset.y, corrected_y, blend_in);
+	const float raw_z = Math::lerp(_mantle_actual_offset.z, corrected_z, blend_in);
+	const float final_yaw_rel = Math::lerp_angle(_mantle_actual_offset_yaw, corrected_yaw_rel, blend_in);
+
+	// Rotate the target-local offset back into world space by the target's yaw.
+	const float cos_y = Math::cos(_mantle_target_yaw);
+	const float sin_y = Math::sin(_mantle_target_yaw);
+	const Vector3 world_offset(
+			raw_x * cos_y - raw_z * sin_y,
+			raw_y,
+			raw_x * sin_y + raw_z * cos_y);
+
+	set_global_position(_mantle_target_pos + world_offset);
+
+	_mesh_yaw = _mantle_target_yaw + final_yaw_rel;
+	if (_mesh_root) {
+		_mesh_root->set_rotation(Vector3(0.0f, _mesh_yaw, 0.0f));
+	}
+}
+
 // ── root motion application (mantle / get-up / turn-in-place) ────────────────
 void PlayerController::_apply_root_motion(float p_dt) {
 	if (p_dt <= 0.0f) {
@@ -1143,26 +1555,62 @@ LocomotionFrame PlayerController::_resolve_motion_state(const Vector3 &p_vel) {
 	}
 
 	if (_land_timer > 0.0f) {
-		frame.motion = _land_heavy ? MotionState::LAND_HEAVY : MotionState::LAND_LIGHT;
+		frame.motion = MotionState::LAND;
+		frame.land_speed_ratio = _land_speed_ratio;
 		return frame;
 	}
 
 	if (!_on_ground) {
 		MotionState mantle_state;
 		const bool moving_forward = frame.blend_direction.y > 0.5f;
-		if (moving_forward && _update_mantle_probe(mantle_state)) {
+		// NEW: airborne ledge grab uses ALS's real Falling profile.
+		if (moving_forward && _update_mantle_probe(MantleContext::FALLING, mantle_state)) {
 			frame.motion = mantle_state;
 			frame.mantle_use_right_hand = _last_mantle_right_hand;
+			frame.mantle_start_position_s = _mantle_start_position_s;
+			_mantle_clip_right_hand = frame.mantle_use_right_hand;
 			_last_mantle_right_hand = !_last_mantle_right_hand;
 			_one_shot_active = true;
 			_one_shot_state = mantle_state;
 			return frame;
 		}
 		frame.motion = p_vel.y > 0.1f ? MotionState::JUMP : MotionState::FALL;
+		// NEW: continuous FallLoop -> FallLoop_Fast blend, matching the same
+		// _land_heavy_fall_speed threshold already used to pick Land Heavy
+		// vs Light - a fast landing implies you were fast-falling on the
+		// way down too, so reusing it keeps the two consistent instead of
+		// introducing a second, separately-tuned threshold.
+		frame.fall_speed_ratio = CLAMP(Math::abs(p_vel.y) / MAX(_land_heavy_fall_speed, 0.01f), 0.0f, 1.0f);
+		// Real ALS Fall graph inputs (see AnimationDriver::update).
+		frame.fall_velocity = p_vel.y;
+		frame.land_prediction = (frame.motion == MotionState::FALL) ? _calculate_land_prediction() : 0.0f;
 		return frame;
 	}
 
 	const bool moving = _has_move_input || (p_vel.x * p_vel.x + p_vel.z * p_vel.z) > 0.04f;
+
+	// NEW: grounded mantle - didn't exist before (the probe only ever ran
+	// while airborne). Real ALS has two grounded contexts: a manual
+	// button-held one (Grounded, 0.5-2.5m, can reach High) and an
+	// automatic no-input one for short ledges (Automatic, 0.4-0.8m, Low
+	// only). Manual is checked first since its range is strictly larger.
+	{
+		MotionState mantle_state;
+		const bool moving_forward = frame.blend_direction.y > 0.5f;
+		const bool manual_hit = _wants_mantle && _update_mantle_probe(MantleContext::GROUNDED, mantle_state);
+		const bool auto_hit = !manual_hit && moving && moving_forward &&
+				_update_mantle_probe(MantleContext::AUTOMATIC, mantle_state);
+		if (manual_hit || auto_hit) {
+			frame.motion = mantle_state;
+			frame.mantle_use_right_hand = _last_mantle_right_hand;
+			frame.mantle_start_position_s = _mantle_start_position_s;
+			_mantle_clip_right_hand = frame.mantle_use_right_hand;
+			_last_mantle_right_hand = !_last_mantle_right_hand;
+			_one_shot_active = true;
+			_one_shot_state = mantle_state;
+			return frame;
+		}
+	}
 
 	if (!moving) {
 		// FIX: TurnInPlace no longer sets _one_shot_active. Unlike
@@ -1191,6 +1639,9 @@ LocomotionFrame PlayerController::_resolve_motion_state(const Vector3 &p_vel) {
 			return frame;
 		}
 		frame.motion = MotionState::IDLE;
+		// NEW: real foot-phase, sampled right at the moment IDLE is
+		// requested - see GaitFootTiming/_left_foot_down().
+		frame.left_foot_down = _left_foot_down();
 		return frame;
 	}
 
@@ -1200,19 +1651,13 @@ LocomotionFrame PlayerController::_resolve_motion_state(const Vector3 &p_vel) {
 		return frame;
 	}
 
-	// FIX: this comparison had no abs() on blend_direction.x. For a RIGHT
-	// strafe, blend_direction.x is positive, so blend.x*2 is a large
-	// positive number and the check correctly failed -> fell back to Run.
-	// For a LEFT strafe, blend_direction.x is NEGATIVE, so blend.x*2 is a
-	// large negative number - "blend.y > (large negative number)" is true
-	// even when blend.y is 0 (pure sideways, zero forward component), so
-	// sprint-strafing left was misclassified as pure forward Sprint and
-	// played the forward-only clip while actually moving sideways. Right
-	// was never broken, only left - matching the reported symptom exactly.
-	// abs() makes the test symmetric: forward has to dominate BOTH strafe
-	// directions equally before Sprint is allowed, matching the "only a
-	// pure-forward Sprint clip exists" comment below.
-	if (_sprinting && frame.blend_direction.y > Math::abs(frame.blend_direction.x) * 2.0f) {
+	// (Replaces the old direction-cone test, which compared velocity against the MESH's facing.)
+	// Sprint = sprint key held AND real CanSprint (input based), AND real ActualGait: ALS only
+	// animates Sprinting once speed exceeds RunSpeed + 10 cm/s. The latch adds hysteresis (leave
+	// below RunSpeed - 10 cm/s) so noise around the threshold can't flap the state.
+	const bool sprint_wanted = _sprinting && _can_sprint();
+	_sprint_latched = sprint_wanted && (_sprint_latched ? frame.speed > (_run_speed - 0.10f) : frame.speed > (_run_speed + 0.10f));
+	if (_sprint_latched) {
 		// only the pure-forward Sprint clip exists - fall back to Run if
 		// the player is sprint-strafing at an angle
 		frame.motion = MotionState::SPRINT;
@@ -1233,8 +1678,23 @@ void PlayerController::_update_anim(float p_dt, const Vector3 &p_vel) {
 	}
 	const LocomotionFrame frame = _resolve_motion_state(p_vel);
 	_anim_driver.update(frame, p_dt);
+
+	// NEW: real ALS directional lean while falling - reuses
+	// frame.blend_direction (already computed from air velocity by
+	// _resolve_motion_state), same normalization convention the grounded
+	// lean uses for strafe/forward ratio. The alpha is no longer a flat
+	// 1.0/0.0 while airborne - it's the real LeanInAirAmount curve, keyed
+	// by vertical velocity (found via the actual AnimBP's
+	// CalculateInAirLeanAmount node): full lean at zero vertical speed,
+	// dipping through a reversed lean mid-fall, fading out at extreme
+	// fall speed. Zero whenever grounded either way.
+	const float fall_alpha = _on_ground ? 0.0f : _eval_rotation_curve(p_vel.y, LEAN_IN_AIR_CURVE, 5);
+	const float fall_lr = CLAMP(frame.blend_direction.x / MAX(_sprint_speed, 0.01f), -1.0f, 1.0f);
+	const float fall_fb = CLAMP(frame.blend_direction.y / MAX(_sprint_speed, 0.01f), -1.0f, 1.0f);
+	_anim_driver.set_fall_lean(fall_lr, fall_fb, fall_alpha);
 	if (_look_ik) {
 		const char *clip_name = nullptr;
+		float clip_time = -1.0f; // >= 0 overrides the driver's elapsed time (mantle starts mid-clip)
 		switch (frame.motion) {
 			case MotionState::GET_UP:
 				clip_name = frame.get_up_from_back ? "ALS_CLF_GetUp_Back" : "ALS_CLF_GetUp_Front";
@@ -1242,29 +1702,70 @@ void PlayerController::_update_anim(float p_dt, const Vector3 &p_vel) {
 			case MotionState::LAND_ROLL:
 				clip_name = "ALS_N_LandRoll_F";
 				break;
-			case MotionState::IDLE: {
-				// NEW: Stop_L/Stop_R only actually apply for the brief
-				// window right after a moving->Idle transition - check
-				// which leaf is ACTUALLY active rather than assuming,
-				// since AnimationDriver's alternator picks L/R internally.
-				const StringName leaf = _anim_driver.get_current_stance_leaf();
-				if (leaf == StringName("Stand_StopL")) {
-					clip_name = "ALS_N_Stop_L_Down";
-				} else if (leaf == StringName("Stand_StopR")) {
-					clip_name = "ALS_N_Stop_R_Down";
-				}
+			// NEW: mantles. The real FootLock / Enable_FootIK curves live on the
+			// MONTAGES wrapping these clips (regenerated JSON aliases them onto the
+			// sequence names), keyed in animation time - and a mantle starts
+			// MID-clip at its height-dependent start position, playing at PlayRate.
+			case MotionState::MANTLE_LOW:
+				clip_name = _mantle_clip_right_hand ? "ALS_N_Mantle_1m_RH" : "ALS_N_Mantle_1m_LH";
+				clip_time = _mantle_start_position_s + _mantle_elapsed * _mantle_play_rate;
 				break;
-			}
+			case MotionState::MANTLE_HIGH:
+				clip_name = "ALS_N_Mantle_2m";
+				clip_time = _mantle_start_position_s + _mantle_elapsed * _mantle_play_rate;
+				break;
 			default:
 				break;
 		}
+		// NEW: states driven by the STANCE MACHINE (Stop, turn-in-place, stance
+		// transitions) are identified by its current leaf rather than by MotionState
+		// - the driver picks the L/R / bucket variant internally. Action motions
+		// above take priority. Real clip play position is used for the time (curves
+		// are keyed in clip time; the Stop clips play at 1.5x, so elapsed REAL time -
+		// what the old Stop-only code used - made the lock engage late).
+		CharString clip_storage;
+		if (!clip_name) {
+			const StringName leaf = _anim_driver.get_current_stance_leaf();
+			bool use_turn_position = false;
+			float fallback_rate = 1.0f;
+			if (leaf == StringName("Stand_StopL")) {
+				clip_name = "ALS_N_Stop_L_Down";
+				fallback_rate = 1.5f;
+			} else if (leaf == StringName("Stand_StopR")) {
+				clip_name = "ALS_N_Stop_R_Down";
+				fallback_rate = 1.5f;
+			} else if (leaf == StringName("StandToCrouch")) {
+				clip_name = "ALS_N_to_CLF";
+			} else if (leaf == StringName("CrouchToStand")) {
+				clip_name = "ALS_CLF_to_N";
+			} else if (leaf == StringName("Stand_TurnInPlace") || leaf == StringName("Crouch_TurnInPlace")) {
+				const StringName bucket = _anim_driver.get_turn_leaf();
+				if (!String(bucket).is_empty()) {
+					clip_storage = vformat("ALS_%s_TurnIP_%s", leaf == StringName("Stand_TurnInPlace") ? "N" : "CLF", String(bucket)).utf8();
+					clip_name = clip_storage.get_data();
+					use_turn_position = true;
+				}
+			}
+			if (clip_name) {
+				const float pos = use_turn_position ? _anim_driver.get_turn_leaf_position() : _anim_driver.get_stance_leaf_position();
+				clip_time = (pos >= 0.0f) ? pos : _anim_driver.get_motion_elapsed() * fallback_rate;
+			}
+		}
 		if (clip_name) {
-			const float t = _anim_driver.get_motion_elapsed();
+			const float t = (clip_time >= 0.0f) ? clip_time : _anim_driver.get_motion_elapsed();
 			const float lock_l = _als_curves.sample(clip_name, "FootLock_L", t, 0.0f);
 			const float lock_r = _als_curves.sample(clip_name, "FootLock_R", t, 0.0f);
 			_look_ik->set_curve_foot_lock(lock_l, lock_r);
+			// NEW: Enable_FootIK_L/R - on the action montages it ramps 0 -> 1
+			// near the END (IK is OFF while getting up / rolling / climbing,
+			// then fades in). Clips without the curve (the Stop clips) fall back
+			// to 1.0 = normal, fully-on locomotion IK.
+			const float ik_l = _als_curves.sample(clip_name, "Enable_FootIK_L", t, 1.0f);
+			const float ik_r = _als_curves.sample(clip_name, "Enable_FootIK_R", t, 1.0f);
+			_look_ik->set_curve_foot_ik_enable(ik_l, ik_r);
 		} else {
 			_look_ik->set_curve_foot_lock(0.0f, 0.0f);
+			_look_ik->set_curve_foot_ik_enable(1.0f, 1.0f);
 		}
 	}
 	// NEW: clears once the TurnInPlace sub-machine's own internal

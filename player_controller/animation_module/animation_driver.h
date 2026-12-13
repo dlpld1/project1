@@ -54,7 +54,7 @@
 //   |   |- Crouch_Idle / Crouch_Walk / Crouch_Rotate
 //   |   |- Crouch_TurnInPlace{L90,L180,R90,R180}
 //   |   `- StandToCrouch / CrouchToStand (bridge one-shots)
-//   |- Jump / Fall / LandLight / LandHeavy / LandRoll
+//   |- Jump / Fall / Land / LandRoll
 //   |- MantleLow{LH,RH} / MantleHigh
 //   |- GetUp{Front,Back}
 //   `- Ragdoll  (root-level, port of the AnimBP's Ragdoll Override -
@@ -73,9 +73,10 @@ public:
 	// on its own.
 	bool is_current_motion(MotionState p_state) const;
 
-	void set_gait_speeds(float p_walk, float p_run) {
+	void set_gait_speeds(float p_walk, float p_run, float p_crouch) {
 		_walk_speed = p_walk;
 		_run_speed = p_run;
+		_crouch_speed = p_crouch;
 	}
 
 	// Root motion for the CURRENT frame, already advanced by the tree this
@@ -94,14 +95,50 @@ public:
 	// update() below (lean/look are computed there, independent of
 	// LocomotionFrame/_resolve_motion_state).
 	void set_lean(float p_lr, float p_fb, float p_alpha);
+	// NEW: real ALS falling directional lean - same shape as set_lean()
+	// above, separate call since it's driven by air velocity direction
+	// rather than ground movement direction (see PlayerController).
+	void set_fall_lean(float p_lr, float p_fb, float p_alpha);
 	void set_look_pitch(float p_pitch_deg);
+	// NEW: real ALS's horizontal look-sweep scrub position (0-1, from
+	// ForwardYawTime's formula - see set_look_yaw_time's .cpp comment for
+	// the simplification this makes vs the full 3-state system). Pushed
+	// EVERY frame unconditionally, not change-gated like most parameters
+	// here - a seek_request needs continuous reassertion or the clip
+	// resumes free-playing between changes.
+	void set_look_yaw_time(float p_time_01);
 
 	// NEW: p_dir is now a full 2D position (matches the 4-way blend space).
 	void set_pivot(const Vector2 &p_dir, float p_amount);
 
+	// NEW: real clip play position (seconds INTO THE CLIP) of the stance machine's
+	// current node, or -1 if unavailable. Foot-lock / Enable_FootIK curves are
+	// keyed in clip time, so sampling them with elapsed REAL time is wrong for any
+	// clip that plays scaled - e.g. the Stop clips run at 1.5x, so the lock was
+	// engaging late.
+	float get_stance_leaf_position() const {
+		return _stance_playback.is_valid() ? (float)_stance_playback->call(StringName("get_current_play_position")) : -1.0f;
+	}
+	// NEW: the active turn-in-place bucket state ("L90"/"L180"/"R90"/"R180") of the
+	// CURRENT stance's turn sub-machine, or an empty name if unavailable, and its
+	// clip play position (-1 if unavailable).
+	StringName get_turn_leaf() const {
+		if (_active_stance_idx >= 0 && _active_stance_idx < 2 && _turn_playback[_active_stance_idx].is_valid()) {
+			return _turn_playback[_active_stance_idx]->get_current_node();
+		}
+		return StringName();
+	}
+	float get_turn_leaf_position() const {
+		if (_active_stance_idx >= 0 && _active_stance_idx < 2 && _turn_playback[_active_stance_idx].is_valid()) {
+			return (float)_turn_playback[_active_stance_idx]->call(StringName("get_current_play_position"));
+		}
+		return -1.0f;
+	}
 
-
-
+	// Debug aid: when on, update() prints one line every 0.05 s (physics frame, motion,
+	// speed, gait, play rate, stance leaf, blend direction) so a freeze or stutter can
+	// be diagnosed from the Output panel. Off by default; changes nothing when off.
+	void set_debug_log(bool p_on) { _debug_log = p_on; }
 
 private:
 	AnimationTree *_tree = nullptr;
@@ -114,14 +151,35 @@ private:
 	StringName _p_stand_walkrun_dir;
 	StringName _p_stand_walkrun_gait[6]; // [F,B,LF,LB,RF,RB]
 	StringName _p_crouch_walk_dir;
+	// NEW: real ALS crouch also uses the stride-blend technique (see
+	// build_crouch_movement_blend_space) - one path per direction, same
+	// pattern as _p_stand_walkrun_gait but a single float (crouch has no
+	// separate run gait to blend against).
+	StringName _p_crouch_walk_stride[4];
 	StringName _p_lean_position;
 	StringName _p_lean_amount;
+	StringName _p_fall_lean_position;
+	StringName _p_fall_lean_amount;
 	StringName _p_look_pitch;
+	// NEW: real ALS scrubs the Look_D/F/U_Sweep clips via an explicit
+	// NormalizedTime/seek parameter (see wrap_with_time_seek) instead of
+	// letting them free-play. UNVERIFIED path convention: state-machine
+	// nested paths are well-established elsewhere in this codebase, but
+	// this is the first use of a sub-tree nested inside a BLEND SPACE
+	// point specifically - Godot may or may not expose the blend point's
+	// given name ("Down"/"Forward"/"Up") as part of the addressable path
+	// the same way a state machine's state name is. If the seek doesn't
+	// take effect, check this first.
+	StringName _p_look_seek[3]; // Down, Forward, Up
+	// Mantle start-time seeks (see build_mantle_leaf). Same caveat as the look
+	// seeks: nested paths unverified against the running scene.
+	StringName _p_mantle_seek_lh;
+	StringName _p_mantle_seek_rh;
+	StringName _p_mantle_seek_high;
 
 	float _walk_speed = 1.65f;
 	float _run_speed = 3.5f;
-
-
+	float _crouch_speed = 2.5f;
 
 	StringName _p_root_playback;
 	// REWORKED: single unified playback for the whole flat StanceMachine -
@@ -138,11 +196,14 @@ private:
 	StringName _p_stand_sprint_scale;
 	StringName _p_crouch_walk_scale;
 
-
 	StringName _p_mantle_low_playback_path;
 	StringName _p_getup_playback_path;
 
 	StringName _p_jump_blend_position;
+	// Real ALS Fall graph blend amounts (see build_fall_blend_tree / update()).
+	StringName _p_fall_fast_amount, _p_fall_flail_amount, _p_fall_land_amount, _p_fall_pred_amount;
+	float _fall_fast_a = 0.0f, _fall_flail_a = 0.0f, _fall_pred_a = 0.0f; // FInterpTo-smoothed alphas
+	StringName _p_land_blend_position;
 
 	// NEW: max blend-space units/sec the WRITTEN direction/gait position
 	// can move by - caps how fast a sudden target change (fast camera turn,
@@ -155,7 +216,6 @@ private:
 
 	Ref<Curve> _stride_curve_walk;
 	Ref<Curve> _stride_curve_run;
-
 
 	// ── every state-name Variant, pre-hashed once ─────────────────────────────
 	// REWORKED: now [2][14] - the SAME MotionState enum value maps to a
@@ -174,7 +234,7 @@ private:
 	// build_stance_machine() for how these are wired into the tree.
 	StringName _sn_sprint_start;
 	StringName _sn_stop_l, _sn_stop_r;
-	bool _next_stop_is_right = false; // alternator, same pattern PlayerController uses for mantle hands
+	bool _next_stop_is_right = false; // NOTE: unused now - Stop_L/R is driven by real LocomotionFrame::left_foot_down (see AnimationDriver::update()), not this alternator.
 
 	// ── cached playback objects (avoids a tree->get() every frame) ──────────
 	mutable Ref<AnimationNodeStateMachinePlayback> _root_playback;
@@ -186,8 +246,15 @@ private:
 	Vector2 _last_stand_dir;
 	Vector2 _last_stand_gait;
 	Vector2 _last_crouch_dir;
+	float _last_crouch_stride = -1.0f;
+	int _active_stance_idx = 0; // set each update(); lets get_turn_leaf() pick the right turn sub-machine
+	bool _debug_log = false;
+	float _dbg_acc = 0.0f;
+	float _dbg_rate = 0.0f;
 	Vector2 _last_lean_position;
 	float _last_lean_amount = -1.0f;
+	Vector2 _last_fall_lean_position;
+	float _last_fall_lean_amount = -1.0f;
 	float _last_look_pitch = 1e9f;
 
 	StringName _p_pivot_position;
@@ -195,9 +262,10 @@ private:
 	Vector2 _last_pivot_position;
 	float _last_pivot_amount = -1.0f;
 
-
 	Vector2 _last_jump_blend_position;
 	bool _has_last_jump_blend_position = false;
+	float _last_fall_speed_ratio = -1.0f;
+	float _last_land_speed_ratio = -1.0f;
 
 	Stance _last_stance = Stance::STANDING;
 	MotionState _last_motion = MotionState::IDLE;

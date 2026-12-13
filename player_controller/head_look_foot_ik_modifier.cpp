@@ -11,6 +11,16 @@ namespace {
 // with a single float compare instead of doing IK/blend math for an
 // imperceptible result.
 constexpr float kAlphaEpsilon = 0.0001f;
+// Real ALS SetFootOffsets VInterpTo speeds, byte-exact literals traced from
+// the actual graph (see the branch comment where they're used): feet drop
+// at 30.0 and rise at 15.0. Unit-independent (exponential approach).
+constexpr float kFootOffsetInterpSpeedDown = 30.0f;
+constexpr float kFootOffsetInterpSpeedUp = 15.0f;
+// Real ALS SetPelvisIKOffset VInterpTo speeds (byte-exact literals).
+constexpr float kPelvisInterpSpeedRising = 10.0f;
+constexpr float kPelvisInterpSpeedLowering = 15.0f;
+// Real ALS ResetIKOffsets: every interp in that graph is 15.0 (byte-exact).
+constexpr float kResetIKOffsetsInterpSpeed = 15.0f;
 } //namespace
 
 void HeadLookFootIkModifier::_bind_methods() {
@@ -142,8 +152,6 @@ void HeadLookFootIkModifier::_process_modification(double p_delta) {
 }
 
 void HeadLookFootIkModifier::_apply_head_look(Skeleton3D *p_sk) {
-
-
 	if (_bone_head == -1) {
 		return;
 	}
@@ -166,8 +174,7 @@ void HeadLookFootIkModifier::_apply_head_look(Skeleton3D *p_sk) {
 }
 
 void HeadLookFootIkModifier::_apply_foot_ik(Skeleton3D *p_sk, float p_dt) {
-
-Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
+	Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 	const float capsule_y_dbg = skel_parent_dbg ? skel_parent_dbg->get_global_transform().origin.y : -999.0f;
 
 	Ref<World3D> world = p_sk->get_world_3d();
@@ -183,31 +190,60 @@ Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 
 	bool l_hit = false, r_hit = false;
 
-		// NEW: real curve-driven foot lock, using actual authored FootLock_L/R
-	// data extracted directly from ALS's source clips (no data for this
-	// existed anywhere importable through Godot's or Blender's FBX
-	// importers - see AlsCurveData). Engage/disengage is EDGE-DETECTED:
-	// the instant a lock engages, capture the foot's current world
-	// position once and hold it there - exactly the "hold a fixed point,
-	// let the two-bone IK naturally stretch/bend as the hip keeps moving"
-	// approach the idle-turn foot-lock attempt used earlier, except this
-	// time the engage/disengage timing comes from real per-frame authored
-	// data instead of a heuristic - which is what made that earlier
-	// attempt unreliable and this one trustworthy.
-	const bool l_should_lock = Math::abs(_curve_lock_l) > 0.5f;
-	const bool r_should_lock = Math::abs(_curve_lock_r) > 0.5f;
-
-	const Vector3 l_foot_world_now = (skel_xform * p_sk->get_bone_global_pose(_bone_l_foot)).origin;
-	const Vector3 r_foot_world_now = (skel_xform * p_sk->get_bone_global_pose(_bone_r_foot)).origin;
-
-	if (l_should_lock && !_l_curve_locked) {
-		_l_locked_world = l_foot_world_now;
+	// NEW: real ALS curve-driven foot lock, now matching the actual
+	// SetFootLocking algorithm (traced from source) instead of a binary
+	// >0.5 threshold snap:
+	//   - Lock alpha only UPDATES when the new curve value is LESS than
+	//     the current alpha, or the new value is >= 1 (a foot can blend
+	//     OUT of a lock or SNAP INTO one, never gradually blend in - real
+	//     ALS's own comment on this).
+	//   - The instant the curve hits 1.0, capture the lock point fresh.
+	//   - While locked (alpha > 0), compensate for capsule movement/
+	//     rotation SINCE LAST FRAME (SetFootLockOffsets) instead of
+	//     freezing one world point forever - so turning in place doesn't
+	//     drag the locked foot around with the capsule.
+	const Transform3D cur_skel_xform = p_sk->get_global_transform();
+	if (_last_skel_xform_valid && (_l_curve_locked || _r_curve_locked)) {
+		const Transform3D delta = cur_skel_xform * _last_skel_xform.affine_inverse();
+		const Quaternion delta_rot = delta.basis.get_rotation_quaternion();
+		if (_l_curve_locked) {
+			_l_locked_world = delta.xform(_l_locked_world);
+			_l_locked_world_rot = (delta_rot * _l_locked_world_rot).normalized();
+		}
+		if (_r_curve_locked) {
+			_r_locked_world = delta.xform(_r_locked_world);
+			_r_locked_world_rot = (delta_rot * _r_locked_world_rot).normalized();
+		}
 	}
-	if (r_should_lock && !_r_curve_locked) {
+	_last_skel_xform = cur_skel_xform;
+	_last_skel_xform_valid = true;
+
+	auto update_lock_alpha = [](float p_curve_value, float p_current_alpha) -> float {
+		if (p_curve_value < p_current_alpha || p_curve_value >= 1.0f - kAlphaEpsilon) {
+			return p_curve_value;
+		}
+		return p_current_alpha; // hold - real ALS never blends INTO a lock gradually
+	};
+	const float l_new_alpha = update_lock_alpha(_curve_lock_l, _l_lock_alpha);
+	const float r_new_alpha = update_lock_alpha(_curve_lock_r, _r_lock_alpha);
+
+	const Transform3D l_foot_xform_now = skel_xform * p_sk->get_bone_global_pose(_bone_l_foot);
+	const Transform3D r_foot_xform_now = skel_xform * p_sk->get_bone_global_pose(_bone_r_foot);
+	const Vector3 l_foot_world_now = l_foot_xform_now.origin;
+	const Vector3 r_foot_world_now = r_foot_xform_now.origin;
+
+	if (l_new_alpha >= 1.0f - kAlphaEpsilon && _l_lock_alpha < 1.0f - kAlphaEpsilon) {
+		_l_locked_world = l_foot_world_now; // just snapped to a fresh lock
+		_l_locked_world_rot = l_foot_xform_now.basis.get_rotation_quaternion();
+	}
+	if (r_new_alpha >= 1.0f - kAlphaEpsilon && _r_lock_alpha < 1.0f - kAlphaEpsilon) {
 		_r_locked_world = r_foot_world_now;
+		_r_locked_world_rot = r_foot_xform_now.basis.get_rotation_quaternion();
 	}
-	_l_curve_locked = l_should_lock;
-	_r_curve_locked = r_should_lock;
+	_l_lock_alpha = l_new_alpha;
+	_r_lock_alpha = r_new_alpha;
+	_l_curve_locked = _l_lock_alpha > kAlphaEpsilon;
+	_r_curve_locked = _r_lock_alpha > kAlphaEpsilon;
 
 	// FIX (floats forever): "hold last value on a miss" fixed the flight-
 	// phase bob, but a foot that NEVER gets a real hit again (capsule
@@ -219,12 +255,30 @@ Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 	// held value and ease it back toward 0 (the animated pose) instead -
 	// so a genuinely bad/out-of-range raycast degrades gracefully back to
 	// "just trust the animation" rather than staying stuck floating.
-	auto sample_offset = [&](int p_foot, float &r_current, float &r_time_since_hit, bool &r_hit_out, const char *p_label) {
+	auto sample_offset = [&](int p_foot, float &r_current, Quaternion &r_current_rot, float &r_time_since_hit, bool &r_hit_out, const char *p_label, float p_enable) {
+		// Real SetFootOffsets: "only update Foot IK offset values if the Foot IK
+		// curve has weight - if it equals 0, clear the offset values."
+		if (p_enable <= kAlphaEpsilon) {
+			r_current = 0.0f;
+			r_current_rot = Quaternion();
+			r_hit_out = false;
+			return;
+		}
 		const Vector3 foot_world = (skel_xform * p_sk->get_bone_global_pose(p_foot)).origin;
 
+		// NEW: real ALS asymmetric trace distances (byte-exact from the
+		// AnimBP CDO), replacing the old single _foot_ray_length used both
+		// directions.
 		PhysicsDirectSpaceState3D::RayParameters params;
-		params.from = foot_world + Vector3(0.0f, _foot_ray_length * 0.5f, 0.0f);
-		params.to = foot_world - Vector3(0.0f, _foot_ray_length, 0.0f);
+		// FIXED to the real SetFootOffsets: the trace runs VERTICALLY THROUGH THE ROOT
+		// PLANE at the foot's X/Z (IKFootFloorLocation = (foot.x, root.z, foot.z)), from
+		// +IK_TraceDistanceAboveFoot to -IK_TraceDistanceBelowFoot around that plane -
+		// NOT from the foot bone's current height (the old version traced from the
+		// bone, so the swing foot's height leaked into the result). The skeleton
+		// origin plays the role of ALS's ik_foot_root: this skeleton has no such bone.
+		const float root_y = skel_xform.origin.y;
+		params.from = Vector3(foot_world.x, root_y + _ik_trace_above_foot, foot_world.z);
+		params.to = Vector3(foot_world.x, root_y - _ik_trace_below_foot, foot_world.z);
 		params.collision_mask = _ground_collision_mask;
 		if (_self_rid.is_valid()) {
 			params.exclude.insert(_self_rid);
@@ -236,23 +290,62 @@ Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 
 		if (hit) {
 			r_time_since_hit = 0.0f;
-			float raw_offset = result.position.y - foot_world.y;
+			// NEW: FootHeight - the bone should land this far ABOVE the
+			// actual ground hit (real ALS's foot mesh sole sits that far
+			// below the bone origin), not clip through it.
+			// Real formula: (ImpactPoint + Normal*FootHeight) - (FloorPoint + Up*FootHeight)
+			// = (ImpactPoint - FloorPoint) + FootHeight*(Normal - Up). Exactly 0 on flat
+			// ground at the root plane. The previous version measured against the foot
+			// BONE and added the full FootHeight, which lifted the feet ~4-5 cm on flat
+			// ground (squatting the legs). Vertical component only: the real offset is a
+			// vector whose X/Z part (FootHeight*Normal.xz, a few cm on slopes) isn't ported.
+			float raw_offset = (result.position.y - root_y) + _foot_height * (result.normal.y - 1.0f);
 			raw_offset = CLAMP(raw_offset, -_max_foot_correction, _max_foot_correction);
-			r_current = Math::move_toward(r_current, raw_offset, _foot_offset_smoothing * p_dt);
+			// NEW: real ALS asymmetric VInterpTo, traced from the actual
+			// SetFootOffsets graph: a Greater(CurrentOffset, Target) branch
+			// picks the speed - offset ABOVE target (foot moving DOWN) uses
+			// 30.0, offset at/below target (foot moving UP) uses 15.0.
+			// Feet drop fast and rise slower. Also a different SHAPE than
+			// the previous move_toward (a constant linear rate): VInterpTo
+			// is an exponential approach, delta = (target - current) *
+			// clamp(dt * speed, 0, 1) - proportional to remaining distance,
+			// not a fixed units/sec. Units-independent, so the real values
+			// (authored in cm) transfer to meters unchanged.
+			const float interp_speed = (r_current > raw_offset) ? kFootOffsetInterpSpeedDown : kFootOffsetInterpSpeedUp;
+			r_current += (raw_offset - r_current) * CLAMP(p_dt * interp_speed, 0.0f, 1.0f);
+
+			// NEW: rotation offset from the ground normal (pitch/roll to
+			// match slope) - real ALS applies this alongside the vertical
+			// position offset; previously this modifier only did position.
+			const Vector3 up = Vector3(0.0f, 1.0f, 0.0f);
+			Vector3 normal = result.normal;
+			if (normal.length_squared() < 0.0001f) {
+				normal = up;
+			}
+			normal.normalize();
+			const Quaternion target_rot(up, normal); // shortest-arc rotation from world-up to the ground normal
+			r_current_rot = r_current_rot.slerp(target_rot, MIN(1.0f, _foot_rot_offset_smoothing * p_dt));
 		} else {
 			r_time_since_hit += p_dt;
 			if (r_time_since_hit > _stale_reset_time) {
 				// Gone too long with no real ground data - stop holding,
 				// ease back toward the animated pose instead of staying
 				// frozen forever.
-				r_current = Math::move_toward(r_current, 0.0f, _foot_offset_smoothing * p_dt);
+				// Real ALS ResetIKOffsets rate: every VInterpTo/RInterpTo in
+				// that graph uses 15.0 (byte-exact), exponential approach to
+				// zero. The TRIGGER here is still this modifier's own
+				// no-ground-hit heuristic, not ALS's MovementState==InAir
+				// switch - this class has no movement-state input.
+				const float reset_t = CLAMP(p_dt * kResetIKOffsetsInterpSpeed, 0.0f, 1.0f);
+				r_current += (0.0f - r_current) * reset_t;
+				r_current_rot = r_current_rot.slerp(Quaternion(), reset_t);
 			}
-			// else: brief miss, hold r_current unchanged - normal flight phase.
+			// else: brief miss, hold r_current/r_current_rot unchanged - normal flight phase.
 		}
 	};
 
-	sample_offset(_bone_l_foot, _current_l_foot_offset, _l_time_since_hit, l_hit, "L");
-	sample_offset(_bone_r_foot, _current_r_foot_offset, _r_time_since_hit, r_hit, "R");
+	sample_offset(_bone_l_foot, _current_l_foot_offset, _current_l_foot_rot_offset, _l_time_since_hit, l_hit, "L", _curve_ik_enable_l);
+	sample_offset(_bone_r_foot, _current_r_foot_offset, _current_r_foot_rot_offset, _r_time_since_hit, r_hit, "R", _curve_ik_enable_r);
 
 	const bool l_grounded = _l_time_since_hit <= _ground_grace_period;
 	const bool r_grounded = _r_time_since_hit <= _ground_grace_period;
@@ -268,9 +361,23 @@ Node3D *skel_parent_dbg = Object::cast_to<Node3D>(p_sk->get_parent());
 	} else if (either_stale) {
 		pelvis_target = 0.0f;
 	}
-	_current_pelvis_offset = Math::move_toward(_current_pelvis_offset, pelvis_target, _pelvis_offset_smoothing * p_dt);
+	// Real ALS SetPelvisIKOffset, traced from the actual graph: a
+	// Greater(PelvisTarget, PelvisOffset) branch picks the VInterpTo
+	// speed - target ABOVE current (pelvis rising) = 10.0, otherwise
+	// (lowering) = 15.0. Same lower-faster-than-rise pattern as the feet,
+	// and the same exponential shape (replacing the old constant-rate
+	// move_toward). Byte-exact literals.
+	// Real SetPelvisIKOffset: PelvisAlpha = average of both feet's Enable_FootIK
+	// curve weights; if it is 0 the offset is cleared instead of smoothed.
+	const float pelvis_alpha = (_curve_ik_enable_l + _curve_ik_enable_r) * 0.5f;
+	if (pelvis_alpha <= kAlphaEpsilon) {
+		_current_pelvis_offset = 0.0f;
+	} else {
+		const float pelvis_speed = (pelvis_target > _current_pelvis_offset) ? kPelvisInterpSpeedRising : kPelvisInterpSpeedLowering;
+		_current_pelvis_offset += (pelvis_target - _current_pelvis_offset) * CLAMP(p_dt * pelvis_speed, 0.0f, 1.0f);
+	}
 
-if (_bone_hips != -1) {
+	if (_bone_hips != -1) {
 		// FIX (runaway pelvis drift): AnimationTree may only animate Hips'
 		// ROTATION, not its position - very common in mocap that has no
 		// dedicated position track on this bone. If so,
@@ -293,23 +400,93 @@ if (_bone_hips != -1) {
 		p_sk->force_update_all_bone_transforms();
 	}
 
-	auto solve_foot = [&](int p_upleg, int p_leg, int p_foot, float p_smoothed_offset, bool p_hit, bool p_curve_locked, const Vector3 &p_locked_world) {
-		if (p_curve_locked) {
-			// Real authored lock active - ignore the raycast entirely,
-			// target stays exactly where it was when the lock engaged.
-			_apply_two_bone_ik(p_sk, p_upleg, p_leg, p_foot, p_locked_world);
+	// Real ALS knee-target offsets, byte-exact from the Foot IK graph's "Modify
+	// Knee Targets" ModifyBone nodes: (X=20, Y=30, Z=0) cm on the left and
+	// (X=-20, Y=-30, Z=0) cm on the right, additive in bone space on the
+	// "VB ik_knee_target" virtual bones. The literal axes depend on the UE
+	// mannequin's mirrored ik_foot bone orientation and can't be mapped onto
+	// this skeleton, so the MAGNITUDES are real but the DIRECTION is an
+	// interpretation: the symmetric design intent, 0.30 m forward + 0.20 m
+	// outward (away from the midline) for both legs.
+	constexpr float kKneeTargetForward = 0.30f;
+	constexpr float kKneeTargetOutward = 0.20f;
+	// FIXED: character axes now come from the HIP BONES, not the skeleton node's
+	// basis. The previous version assumed forward = -skeleton Z and right =
+	// skeleton X, but this project's Skeleton3D is rotated 180 deg about Y (the
+	// Mixamo model faces +Z in its own space), so both were INVERTED: the knee
+	// pole was pushed backward and inward on both legs - criss-crossed legs.
+	// right = left hip -> right hip, flattened; forward = up x right (Godot,
+	// Y up: right = +X gives forward = -Z). Independent of any node transform.
+	const Vector3 l_hip_world = (skel_xform * p_sk->get_bone_global_pose(_bone_l_upleg)).origin;
+	const Vector3 r_hip_world = (skel_xform * p_sk->get_bone_global_pose(_bone_r_upleg)).origin;
+	Vector3 char_right = r_hip_world - l_hip_world;
+	char_right.y = 0.0f;
+	char_right = char_right.length_squared() > 0.000001f ? char_right.normalized() : Vector3(1.0f, 0.0f, 0.0f);
+	Vector3 char_forward = Vector3(0.0f, 1.0f, 0.0f).cross(char_right);
+	char_forward = char_forward.length_squared() > 0.000001f ? char_forward.normalized() : Vector3(0.0f, 0.0f, -1.0f);
+
+	auto solve_foot = [&](int p_upleg, int p_leg, int p_foot, float p_smoothed_offset,
+							  const Quaternion &p_rot_offset, bool p_hit, float p_lock_alpha_raw,
+							  const Vector3 &p_locked_world, const Quaternion &p_locked_world_rot,
+							  float p_outward_sign, float p_enable) {
+		// The stored lock alpha can legitimately be NEGATIVE: several clips (CLF turn
+		// clips, Transition_L/R) key FootLock down to -1.0, and the real hysteresis
+		// latches that as "unlocked until the curve next hits 1". ModifyBone treats a
+		// non-positive alpha as irrelevant, so clamp before it becomes a lerp weight
+		// (a raw negative would EXTRAPOLATE away from the lock point).
+		const float p_lock_alpha = CLAMP(p_lock_alpha_raw, 0.0f, 1.0f);
+		if (p_lock_alpha <= kAlphaEpsilon && !p_hit) {
 			return;
 		}
-		if (!p_hit) {
-			return;
-		}
-		const Vector3 foot_world = (skel_xform * p_sk->get_bone_global_pose(p_foot)).origin;
-		Vector3 target = foot_world;
-		target.y += (p_smoothed_offset - _current_pelvis_offset);
-		_apply_two_bone_ik(p_sk, p_upleg, p_leg, p_foot, target);
+		const Transform3D foot_xform = skel_xform * p_sk->get_bone_global_pose(p_foot);
+		const Vector3 foot_world = foot_xform.origin;
+		const Quaternion animated_world_rot = foot_xform.basis.get_rotation_quaternion();
+
+		// Sequential composition matching real ALS's ModifyBone chain: Step 1
+		// (FootLock, Replace + alpha) lerps toward the ABSOLUTE locked
+		// transform; Step 2 (FootOffset) then adds the ground correction.
+		const Vector3 step1_pos = foot_world.lerp(p_locked_world, p_lock_alpha);
+		const Quaternion step1_rot = animated_world_rot.slerp(p_locked_world_rot, p_lock_alpha);
+
+		Vector3 final_target = step1_pos;
+		// Additive layers scale by the Enable_FootIK curve (ModifyBone alpha).
+		final_target.y += (p_smoothed_offset * p_enable - _current_pelvis_offset);
+
+		// FIXED: the real foot-offset ModifyBone is Additive in WORLD space
+		// (RotationMode=BMM_Additive, RotationSpace=BCS_WorldSpace). The ground
+		// tilt (p_rot_offset) is a world-space delta, so it must be
+		// PRE-multiplied (delta * current). The previous pass post-multiplied,
+		// which applied it in the foot's local frame instead.
+		const Quaternion final_world_rot = (Quaternion().slerp(p_rot_offset, p_enable) * step1_rot).normalized();
+
+		// NEW: real ALS knee pole (TwoBoneIK JointTarget). "VB ik_knee_target"
+		// has source=ik_foot, target=calf: the animated knee position expressed
+		// RELATIVE TO THE FOOT and rigidly carried with it. It is a child of
+		// ik_foot (the lock layer), NOT of the Offset virtual bone, so it follows
+		// step1 only - not the ground height offset or slope tilt. A locked foot
+		// that rotates relative to the body therefore drags its knee direction
+		// with it; the old solver took the pole from the body-relative animated
+		// knee, so knees kept pointing body-forward while the feet turned away.
+		// Must be read BEFORE the solve moves the leg bones.
+		const Vector3 knee_anim_world = (skel_xform * p_sk->get_bone_global_pose(p_leg)).origin;
+		const Quaternion animated_world_rot_inv = animated_world_rot.inverse();
+		const Vector3 knee_rel_foot = animated_world_rot_inv.xform(knee_anim_world - foot_world);
+		const Vector3 offset_world_anim = char_forward * kKneeTargetForward + char_right * (p_outward_sign * kKneeTargetOutward);
+		const Vector3 offset_in_foot = animated_world_rot_inv.xform(offset_world_anim) * p_enable;
+		const Vector3 pole_world = step1_pos + step1_rot.xform(knee_rel_foot + offset_in_foot);
+
+		Basis leg_basis_after;
+		_apply_two_bone_ik(p_sk, p_upleg, p_leg, p_foot, final_target, 1.0f, &leg_basis_after, &pole_world);
+
+		// World rotation -> LOCAL bone rotation via the leg's actual
+		// POST-solve orientation (leg_basis_after).
+		const Basis parent_global_now = skel_xform.basis * leg_basis_after;
+		const Basis foot_local_basis = parent_global_now.inverse() * Basis(final_world_rot);
+		p_sk->set_bone_pose_rotation(p_foot, foot_local_basis.get_rotation_quaternion());
 	};
-	solve_foot(_bone_l_upleg, _bone_l_leg, _bone_l_foot, _current_l_foot_offset, l_hit, _l_curve_locked, _l_locked_world);
-	solve_foot(_bone_r_upleg, _bone_r_leg, _bone_r_foot, _current_r_foot_offset, r_hit, _r_curve_locked, _r_locked_world);
+	// outward sign: left foot's outward is -right, right foot's is +right.
+	solve_foot(_bone_l_upleg, _bone_l_leg, _bone_l_foot, _current_l_foot_offset, _current_l_foot_rot_offset, l_hit, _l_lock_alpha, _l_locked_world, _l_locked_world_rot, -1.0f, _curve_ik_enable_l);
+	solve_foot(_bone_r_upleg, _bone_r_leg, _bone_r_foot, _current_r_foot_offset, _current_r_foot_rot_offset, r_hit, _r_lock_alpha, _r_locked_world, _r_locked_world_rot, 1.0f, _curve_ik_enable_r);
 }
 // Port of the AnimBP's "Hand IK" comment block: two TwoBoneIK nodes on
 // hand_l/hand_r, each alpha-gated by an Enable_HandIK_L/R curve. There's no
@@ -326,12 +503,17 @@ void HeadLookFootIkModifier::_apply_hand_ik(Skeleton3D *p_sk) {
 }
 
 // Port of the AnimBP's "Apply Aim Offsets or manual spine rotation"
-// ModifyBone chain: the SAME additive Rotator is written to Pelvis and all
-// three spine bones (that's what the source graph does - every ModifyBone
-// pin reads the same SpineRotation variable get, not a fraction split
-// across the chain). Blended toward identity by _spine_rotation_alpha,
-// mirroring the AnimBP's Enable_SpineRotation curve -> TwoWayBlend. Builds
-// the delta quaternion ONCE per frame and reuses it for all four bones.
+// ModifyBone chain. CORRECTED comment (this one was stale/wrong): the real
+// source does divide - UpdateAimingValues computes
+// "SpineRotation = AimingYawAngle / NumSpineAndPelvisBones" ONCE, then every
+// ModifyBone reads that SAME already-divided value. The call site in
+// PlayerController (kSpineChainBoneCount = 4.0f, matching Hips+Spine1+
+// Spine2+Spine3 = "spine+pelvis bones" exactly) already does this divide
+// correctly - this function just applies the same divided value to all four
+// bones, which is the right behavior, confirmed against the real source.
+// Blended toward identity by _spine_rotation_alpha, mirroring the AnimBP's
+// Enable_SpineRotation curve -> TwoWayBlend. Builds the delta quaternion
+// ONCE per frame and reuses it for all four bones.
 void HeadLookFootIkModifier::_apply_spine_rotation(Skeleton3D *p_sk) {
 	// NOTE: Basis has no single-Vector3(euler) constructor in Godot 4 - the
 	// (axis, angle) constructor used in _apply_head_look is a different
@@ -360,7 +542,15 @@ void HeadLookFootIkModifier::_apply_spine_rotation(Skeleton3D *p_sk) {
 // resulting deltas toward identity - shared by both Foot IK (always
 // alpha=1.0) and Hand IK.
 void HeadLookFootIkModifier::_apply_two_bone_ik(Skeleton3D *p_sk, int p_root, int p_mid, int p_tip,
-		const Vector3 &p_target_world, float p_alpha) {
+		const Vector3 &p_target_world, float p_alpha, Basis *r_tip_parent_basis_after,
+		const Vector3 *p_pole_world) {
+	if (r_tip_parent_basis_after) {
+		// Safe default for every early-return below: no correction applied
+		// this call, so the mid bone's basis is just whatever it already
+		// animated to - correct starting point for a caller composing a
+		// tip-bone rotation regardless of whether this solve actually ran.
+		*r_tip_parent_basis_after = p_sk->get_bone_global_pose(p_mid).basis;
+	}
 	if (p_alpha <= kAlphaEpsilon) {
 		return; // fully off - skip the solve entirely, not just the write
 	}
@@ -442,7 +632,11 @@ void HeadLookFootIkModifier::_apply_two_bone_ik(Skeleton3D *p_sk, int p_root, in
 	const Vector3 old_upper_dir = (knee_pos - hip_pos).normalized();
 	const Vector3 old_lower_dir = (foot_pos - knee_pos).normalized();
 
-	const Vector3 to_knee = knee_pos - hip_pos;
+	// NEW: an explicit pole (ALS's JointTarget virtual bone) replaces the animated
+	// knee as the bend-plane reference. old_upper_dir above still uses the REAL
+	// knee - the delta rotation must start from where the bones actually are.
+	const Vector3 pole_ref = p_pole_world ? skel_xform.affine_inverse().xform(*p_pole_world) : knee_pos;
+	const Vector3 to_knee = pole_ref - hip_pos;
 	Vector3 pole_dir = to_knee - target_dir * to_knee.dot(target_dir);
 	if (pole_dir.length_squared() < 0.0001f) {
 		// Knee is (almost) exactly on the hip->target line - fall back to
@@ -499,4 +693,11 @@ void HeadLookFootIkModifier::_apply_two_bone_ik(Skeleton3D *p_sk, int p_root, in
 	const Basis knee_delta_basis(knee_delta_q);
 	const Basis knee_local_delta = mid_parent_global_new.inverse() * knee_delta_basis * mid_parent_global_new;
 	p_sk->set_bone_pose_rotation(p_mid, knee_local_delta.get_rotation_quaternion() * p_sk->get_bone_pose_rotation(p_mid));
+
+	if (r_tip_parent_basis_after) {
+		// mid's own resulting skeleton-space basis, now that its rotation
+		// has actually been written above - this is p_tip's real parent
+		// basis for this frame.
+		*r_tip_parent_basis_after = knee_delta_basis * mid_parent_global_new;
+	}
 }

@@ -41,6 +41,22 @@ public:
 		LOOKING_DIRECTION,
 	};
 
+	// NEW: real ALS movement model - selects which of the three
+	// accel/decel/friction/rotation curve sets governs movement. ALS ships
+	// all three (Normal/Responsive/Sluggish are actual asset names); this
+	// project only ever used Normal until now. No confirmed ALS trigger
+	// condition for switching models was found this session - wire this up
+	// to whatever fits your design (aiming, injury, etc).
+	enum class MovementModel : uint8_t {
+		NORMAL,
+		RESPONSIVE,
+		SLUGGISH,
+	};
+
+public:
+	MovementModel get_movement_model() const { return _movement_model; }
+	void set_movement_model(MovementModel v) { _movement_model = v; }
+
 private:
 	// NEW: one keyframe of ALS's ground-movement curves (MaxAcceleration /
 	// BrakingDeceleration), keyed by "MappedSpeed" (0=idle,1=walk,2=run,
@@ -85,6 +101,29 @@ private:
 	// the speed you get holding full forward input while crouched.
 	float _crouch_speed = 2.0f; // ALS Crouching Run = 200 cm/s
 
+	// NEW: real per-gait foot-plant timing, extracted byte-exact from each
+	// gait's forward locomotion clip's AuthoredSyncMarkers ("Left"/"Right"
+	// events baked into the animation at import, normalized 0-1 by the
+	// clip's own SequenceLength). Replaces the old "just alternate every
+	// stop" heuristic for choosing Stop_L_Down vs Stop_R_Down - this is
+	// real foot-phase data, not a guess. Approximation being made: using
+	// the FORWARD clip's timing as a stand-in for all directions (stride
+	// timing doesn't fundamentally change with travel direction, but this
+	// hasn't been verified against the L/R/backward clips' own markers).
+	struct GaitFootTiming {
+		float cycle_length_s;
+		float left_norm; // 0-1, normalized marker time within the cycle
+		float right_norm;
+	};
+	static constexpr GaitFootTiming WALK_FOOT_TIMING{ 1.133333f, 0.089793f, 0.588550f };
+	static constexpr GaitFootTiming RUN_FOOT_TIMING{ 0.800000f, 0.041751f, 0.541297f };
+	static constexpr GaitFootTiming SPRINT_FOOT_TIMING{ 0.600000f, 0.089655f, 0.589960f };
+	// Current phase (0-1) within whichever gait's cycle is currently
+	// active. Freezes while stopped (a real planted foot doesn't teleport
+	// back to phase 0 when you stop), advances again from wherever it left
+	// off once you start moving. See _advance_gait_phase()/_left_foot_down().
+	float _gait_phase = 0.0f;
+
 	// NEW: whether a movement key was actually pressed THIS tick - cached
 	// once, read by both _resolve_motion_state() and _rotate_mesh() so
 	// neither has to rely on velocity magnitude alone to decide "moving,"
@@ -92,6 +131,9 @@ private:
 	// reversals (velocity vector swings through ~0 magnitude even with
 	// input still held). See the fix notes for the 0.04-threshold bug.
 	bool _has_move_input = false;
+	float _move_input_amount = 0.0f; // 0-1 input magnitude (ALS MovementInputAmount)
+	Vector2 _move_input_local; // (right, forward) input axes this tick
+	bool _sprint_latched = false; // sprint hysteresis, see _resolve_motion_state
 
 	// NEW: how much the body's own turn rate contributes to Lean, on top of
 	// the existing strafe-based contribution - see the fix notes for why
@@ -136,6 +178,10 @@ private:
 	// a new absolute number: 1.3022 / 2.5 (old speed) -> scaled to the new
 	// 2.0 crouch speed.
 	float _crouch_anim_speed = 1.0418f; // was 1.3022f (for old _crouch_speed = 2.5f)
+	// NOTE: _walk/_run/_sprint/_crouch_anim_speed above are NO LONGER read by the
+	// animation driver. Play rate now follows the real ALS formulas using the authored
+	// animation speeds (kAnimatedWalk/Run/Sprint/CrouchSpeed in animation_driver.cpp);
+	// setting these equal to the movement speeds was a misreading of the source.
 
 	// NEW: see the RotationMode enum comment above.
 	RotationMode _rotation_mode = RotationMode::LOOKING_DIRECTION; // default preserves existing behavior
@@ -197,6 +243,158 @@ private:
 		{ 2.0f, 5.0f, 3.792662f, 3.792662f },
 		{ 3.0f, 20.0f, 26.585165f, 26.585165f }
 	};
+
+	// NEW: real ALS Responsive and Sluggish movement/rotation curves,
+	// byte-exact same as Normal above. Unlike Normal (linear/step), these
+	// are genuinely cubic for every channel - hence RotCurveKey (with
+	// tangents) + _eval_rotation_curve for ALL of these, not the simpler
+	// CurveKey/_eval_movement_curve pair Normal uses. See MovementModel
+	// enum - nothing in this session confirmed ALS's real trigger for
+	// switching models, so wiring WHEN to use these is up to you.
+	static constexpr RotCurveKey RESPONSIVE_ACCEL_CURVE[4] = {
+		{ 0.0f, 25.0f, 0.0f, 0.0f }, { 1.0f, 25.0f, 0.0f, 0.0f },
+		{ 2.0f, 25.0f, 0.0f, -58.63394f }, { 3.0f, 5.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey RESPONSIVE_DECEL_CURVE[4] = {
+		{ 0.0f, 20.0f, 0.0f, 0.0f }, { 1.0f, 20.0f, 0.0f, 0.0f },
+		{ 2.0f, 20.0f, 0.0f, -27.1564f }, { 3.0f, 8.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey RESPONSIVE_FRICTION_CURVE[4] = {
+		{ 0.0f, 10.0f, 0.0f, 0.0f }, { 1.0f, 10.0f, 0.0f, 0.0f },
+		{ 2.0f, 10.0f, 0.0f, 0.0f }, { 3.0f, 5.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey RESPONSIVE_ROTATION_CURVE[4] = {
+		{ 0.0f, 5.0f, 2.470298f, 2.470298f }, { 1.0f, 8.0f, 3.5f, 3.5f },
+		{ 2.0f, 12.0f, 5.423583f, 5.423583f }, { 3.0f, 20.0f, 13.164665f, 13.164665f }
+	};
+
+	static constexpr RotCurveKey SLUGGISH_ACCEL_CURVE[4] = {
+		{ 0.0f, 5.0f, 0.0f, 0.0f }, { 1.0f, 5.0f, 0.0f, 0.0f },
+		{ 2.0f, 5.0f, 0.0f, -7.18299f }, { 3.0f, 2.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey SLUGGISH_DECEL_CURVE[4] = {
+		{ 0.0f, 10.0f, 0.0f, 0.0f }, { 1.0f, 10.0f, 0.0f, 0.0f },
+		{ 2.0f, 7.5f, -5.853404f, -5.853721f }, { 3.0f, 3.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey SLUGGISH_FRICTION_CURVE[4] = {
+		{ 0.0f, 4.0f, 0.0f, 0.0f }, { 1.0f, 4.0f, 0.0f, 0.0f },
+		{ 2.0f, 3.0f, -2.125026f, -2.125013f }, { 3.0f, 1.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey SLUGGISH_ROTATION_CURVE[4] = {
+		{ 0.0f, 0.5f, 4.918384f, 4.918384f }, { 1.0f, 3.0f, 0.668238f, 0.668238f },
+		{ 2.0f, 5.0f, 4.052749f, 4.052749f }, { 3.0f, 15.0f, 17.272293f, 17.272293f }
+	};
+
+	// Real ALS LandPredictionBlend curve (byte-exact): input = the sweep's hit
+	// fraction along the trace, output = prediction weight. 1.0 at contact easing
+	// to 0 at full distance, steep at the start (slope -2.066).
+	static constexpr RotCurveKey LAND_PREDICTION_CURVE[2] = {
+		{ 0.0f, 1.0f, -2.066087f, -2.066088f }, { 1.0f, 0.0f, 0.0f, 0.0f }
+	};
+
+	// NEW: real ALS mantle correction curves (Data/Curves/MantleCurves/
+	// Mantle_1m.uasset, Mantle_2m.uasset), byte-exact. Channel assignment
+	// (X=Position, Y=XYCorrection, Z=ZCorrection) is now CONFIRMED (not
+	// just inferred) - traced the real MantleUpdate function via a
+	// Ctrl+C text export: three local variables of those exact names sit
+	// immediately after the vector break, feeding the TLerp chain below.
+	static constexpr RotCurveKey MANTLE_LOW_POSITION_CURVE[4] = {
+		{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.3f, 0.0f, 0.0f, 0.0f },
+		{ 0.7f, 1.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey MANTLE_LOW_XY_CURVE[2] = {
+		{ 0.1f, 0.0f, 0.0f, 0.0f }, { 0.4f, 1.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey MANTLE_LOW_Z_CURVE[2] = {
+		{ 0.3f, 0.0f, 0.0f, 0.0f }, { 0.6f, 1.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey MANTLE_HIGH_POSITION_CURVE[4] = {
+		{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.333f, 0.0f, 0.0f, 0.0f },
+		{ 1.0f, 1.0f, 0.0f, 0.0f }, { 2.1f, 1.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey MANTLE_HIGH_XY_CURVE[2] = {
+		{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.3f, 1.0f, 0.0f, 0.0f }
+	};
+	static constexpr RotCurveKey MANTLE_HIGH_Z_CURVE[3] = {
+		{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.333f, 0.0f, 0.0f, 0.0f }, { 0.7f, 1.0f, 0.0f, 0.0f }
+	};
+
+	// NEW: real Mantle_Asset struct values, confirmed via a Ctrl+C text
+	// export of GetMantleAsset (literal pin defaults, no ambiguity).
+	// StartingOffset=(0,65,200)cm is IDENTICAL for Low and High - traced
+	// through MantleStart: it's used as (forward_reach=65cm=0.65m,
+	// vertical_drop=200cm=2.0m) to build MantleAnimatedStartOffset, i.e.
+	// "where the animation assumes you started": 0.65m back from the
+	// ledge and 2.0m below it, same rotation as the ledge target.
+	static constexpr float MANTLE_ANIM_START_FORWARD = 0.65f;
+	static constexpr float MANTLE_ANIM_START_DOWN = 2.0f;
+	// PlayRate/StartPosition per bucket. Real ALS remaps these by
+	// MantleHeight via MapRangeClamped, but both PlayRate range endpoints
+	// are equal per bucket (LowPlayRate=HighPlayRate within each), so in
+	// practice they're flat constants, not truly height-dependent -
+	// treated as such here.
+	static constexpr float MANTLE_LOW_PLAY_RATE = 1.0f;
+	static constexpr float MANTLE_HIGH_PLAY_RATE = 1.2f;
+	// CORRECTED (pin-traced): StartingPosition is SECONDS - it feeds
+	// Montage_Play's InTimeToStartMontageAt, and MantleStart sets the timeline
+	// length to (curve length - StartingPosition), only meaningful in seconds.
+	// The previous pass treated 0.5/0.6 as a FRACTION of clip length (0.75 s /
+	// 1.6 s) and missed HighStartPosition = 0.0 entirely, so it also wrongly
+	// made the value a flat constant. The real formula is
+	// MapRangeClamped(MantleHeight, LowHeight, HighHeight, LowStartPosition,
+	// HighStartPosition): taller ledges start the animation EARLIER.
+	// Heights in meters (authored 50/100 and 125/200 cm).
+	static constexpr float MANTLE_LOW_HEIGHT_MIN = 0.5f;
+	static constexpr float MANTLE_LOW_HEIGHT_MAX = 1.0f;
+	static constexpr float MANTLE_LOW_START_AT_MIN = 0.5f; // seconds
+	static constexpr float MANTLE_LOW_START_AT_MAX = 0.0f;
+	static constexpr float MANTLE_HIGH_HEIGHT_MIN = 1.25f;
+	static constexpr float MANTLE_HIGH_HEIGHT_MAX = 2.0f;
+	static constexpr float MANTLE_HIGH_START_AT_MIN = 0.6f; // seconds
+	static constexpr float MANTLE_HIGH_START_AT_MAX = 0.0f;
+
+	// Captured once when a mantle is triggered - see _update_mantle_probe
+	// and _apply_mantle_correction. Offsets are stored relative to the
+	// target's own yaw (i.e. already "un-rotated" into the target's local
+	// frame), matching how ALS's MakeRelativeTransform macro produces them.
+	Vector3 _mantle_actual_offset; // character's real start position, local to target
+	float _mantle_actual_offset_yaw = 0.0f; // character's real start yaw, relative to target
+	Vector3 _mantle_target_pos;
+	float _mantle_target_yaw = 0.0f;
+	float _mantle_elapsed = 0.0f;
+	// Per-mantle values derived from the ledge height at trigger time (see
+	// _update_mantle_probe): where in the clip the montage starts (seconds) and
+	// the playback rate the timeline AND the animation both run at.
+	float _mantle_start_position_s = 0.0f;
+	bool _mantle_clip_right_hand = false; // which hand's clip is playing, for curve lookup
+	float _mantle_play_rate = 1.0f;
+	// NEW: real ALS's MantleTimeline BlendIn track, byte-exact - found and
+	// extracted directly from the Blueprint's embedded UCurveFloat object
+	// (bIsExternalCurve=false, so it's not a separate curve asset - it
+	// lives inline inside ALS_Base_CharacterBP.uasset itself). Exactly 2
+	// keys: (0,0) cubic-with-zero-tangent -> (0.2,1.0) - a smooth ease,
+	// not a linear ramp like the first pass at this used. The 0.2s
+	// duration was already correct as an approximation; the shape wasn't.
+	static constexpr RotCurveKey MANTLE_BLEND_IN_CURVE[2] = {
+		{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.2f, 1.0f, 0.0f, 0.0f }
+	};
+
+	MovementModel _movement_model = MovementModel::NORMAL;
+	// NEW: real ALS's LeanInAirAmount curve (Data/Curves/AnimationBlendCurves/
+	// LeanInAirAmount.uasset) - found via the actual AnimBP graph reference
+	// (CalculateInAirLeanAmount node), NOT a flat "always full amount while
+	// airborne" like the first pass at falling lean used. Keyed by vertical
+	// velocity (m/s, negative = falling): full lean (1.0) at zero vertical
+	// speed (jump apex / start of a fall), dipping through a REVERSED lean
+	// (as low as -0.93) in the middle of a fast fall, fading to 0 at
+	// extreme fall speed. Byte-exact, cubic, real tangent data.
+	static constexpr RotCurveKey LEAN_IN_AIR_CURVE[5] = {
+		{ -40.000000f, 0.000000f, 0.00000000f, 0.00000000f },
+		{ -32.776831f, -0.122851f, -0.05332971f, -0.05332971f },
+		{ -22.519309f, -0.932240f, -0.04659099f, -0.04663116f },
+		{ -12.475488f, -0.794192f, 0.08580371f, 0.08580371f },
+		{ 0.000000f, 1.000000f, 0.00000000f, 0.00000000f }
+	};
 	float _air_acceleration = 6.0f;
 	float _air_deceleration = 4.0f;
 	float _jump_velocity = 6.5f;
@@ -218,12 +416,49 @@ private:
 	float _move_turn_speed = 3600.0f; // moving turn rate, deg/sec (10 rev/sec)
 
 	// mantle probe tunables - see _update_mantle_probe. All in meters.
-	float _mantle_min_height = 0.4f; // below this, just walk over it, don't mantle
-	float _mantle_low_max_height = 1.3f;
-	float _mantle_high_max_height = 2.2f;
+	// NEW: split into ALS's real 3 trace contexts (Grounded/Automatic/
+	// Falling), byte-exact from the character Blueprint's CDO. An earlier
+	// pass at this wrongly conflated them into one shared set:
+	// _update_mantle_probe only ever runs while airborne (!_on_ground), so
+	// it was always playing the role of Falling, NOT Automatic like that
+	// pass assumed - fixed below to use the real Falling range (0.5-1.5m),
+	// which DOES cross the 1.25m Low/High split (MANTLE_HIGH restored for
+	// this context, since it's reachable here unlike Automatic).
+	float _mantle_falling_min_height = 0.5f;
+	float _mantle_falling_low_max_height = 1.25f;
+	float _mantle_falling_max_height = 1.5f;
 
-	// heavy vs light landing threshold - |velocity.y| at the moment of impact
+	// Automatic (grounded, no button) - genuinely new, real ALS never
+	// reaches High here (0.8m tops out below the split), so Low-only.
+	// Used whenever the player is grounded and walks into a short ledge,
+	// no input needed.
+	float _mantle_automatic_min_height = 0.4f;
+	float _mantle_automatic_max_height = 0.8f;
+
+	// Grounded/manual (button-held) - also genuinely new. Wire
+	// set_wants_mantle() to your own "hold to mantle" input action to use
+	// this; _wants_mantle defaults false, so this is a no-op until you do.
+	float _mantle_grounded_min_height = 0.5f;
+	float _mantle_grounded_low_max_height = 1.25f;
+	float _mantle_grounded_max_height = 2.5f;
+	bool _wants_mantle = false;
+	bool _debug_anim_log = false;
+	bool _debug_foot_ik_off = false;
+
+	// (old discrete heavy-vs-light threshold guess - superseded below by
+	// the real verified constants, see LAND_SPEED_IN_MIN/MAX/OUT_MAX.
+	// Kept only so the exported get/set doesn't break existing overrides;
+	// no longer read by the landing logic.)
 	float _land_heavy_fall_speed = 8.0f;
+	// NEW: real ALS Land_Light/Land_Heavy blend range, byte-exact from the
+	// actual AnimGraph's AnimNode_TwoWayBlend (AlphaScaleBiasClamp,
+	// bMapRange=true): InRange 750-1500 cm/s -> OutRange 0.0-0.75. Note the
+	// OUT max is 0.75, not 1.0 - real ALS never reaches a pure Heavy pose,
+	// always keeps at least 25% Light blended in even at extreme fall
+	// speed. Converted to m/s for Godot.
+	static constexpr float LAND_SPEED_IN_MIN = 7.5f;
+	static constexpr float LAND_SPEED_IN_MAX = 15.0f;
+	static constexpr float LAND_SPEED_OUT_MAX = 0.75f;
 
 	// REWORKED: in VELOCITY_DIRECTION mode while idle, this is the
 	// threshold - how far the camera can diverge from body yaw before the
@@ -283,19 +518,29 @@ private:
 	// value in that same real-degree scale.
 	float _lean_amount_deg = 10.0f;
 	float _lean_smoothing = 24.0f; // deg/sec the raw lean target can change by - separate from the alpha gate below
-	// REWORKED: spine look-follow now gets its OWN, much faster rate -
-	// it used to share _lean_smoothing with the banking/forward lean, but
-	// that rate is intentionally slow (leans should ease, not snap). The
-	// spine is supposed to track the camera closely, similar in spirit to
-	// how the head tracks it with zero smoothing at all - sharing the
-	// lean's slow rate was why the spine visibly lagged behind the head.
-	// Default set high enough to read as near-instant while still being a
-	// clamped move_toward (not a raw assignment like the head), so it
-	// can't pop if you want a little easing left in it - push this even
-	// higher (150-200) or drop the easing entirely (see _rotate_mesh) if
-	// you want it to match the head exactly.
-	float _spine_look_smoothing = 100.0f; // deg/sec
+	// REWORKED: real ALS value confirmed byte-exact from the AnimBP's CDO
+	// (SmoothedAimingRotationInterpSpeed = 10.0) - and the TECHNIQUE
+	// changed too, not just the number. Every previous pass at this
+	// smoothed the ANGLE (the remaining degrees to the camera) directly,
+	// with various rates tried to fight the "snaps back when the body
+	// itself turns fast" problem described above. The real fix, now
+	// confirmed from source: smooth the camera ROTATION itself first
+	// (_smoothed_camera_yaw_deg, RInterpTo-style below), THEN compute the
+	// angle from that. This decouples it from body-yaw snaps entirely,
+	// rather than just smoothing harder to hide the coupling. Units are
+	// now an interp speed (RInterpTo's t = clamp(dt*speed,0,1)), not
+	// deg/sec - not directly comparable to the old value despite the
+	// similar-looking number.
+	float _spine_look_smoothing = 10.0f;
 	float _current_spine_look_deg = 0.0f;
+	float _smoothed_camera_yaw_deg = 0.0f;
+	// NEW: real ALS "Look Towards Input" - a separate look-sweep source
+	// used instead of camera-look while RotationMode == VELOCITY_DIRECTION
+	// (confirmed: the AnimBP's top-level switch between these two states
+	// literally reads the RotationMode variable). Same
+	// smooth-then-derive-angle technique, byte-exact
+	// InputYawOffsetInterpSpeed = 8.0 from the CDO.
+	float _smoothed_input_yaw_deg = 0.0f;
 	// NEW: matches the real ALS AnimBP exactly (confirmed from the actual
 	// exported graph) - leaning is masked OFF entirely below Run speed
 	// ("Apply Leaning Additive to only the Run and Sprint animations"),
@@ -391,7 +636,9 @@ private:
 	float _coyote_timer = 0.0f;
 	float _jump_buffer = 0.0f;
 	float _land_timer = 0.0f;
-	bool _land_heavy = false;
+	// NEW: real continuous Land_Light/Land_Heavy blend ratio (0-0.75),
+	// replaces the old discrete _land_heavy boolean.
+	float _land_speed_ratio = 0.0f;
 	float _mesh_yaw = 0.0f;
 	// NEW: the yaw wish/velocity was actually built from this physics tick -
 	// deliberately NOT the same as the live _mesh_yaw, which can keep
@@ -444,12 +691,32 @@ private:
 	static float _eval_movement_curve(float p_t, const CurveKey *p_keys, int p_count);
 	static float _eval_rotation_curve(float p_t, const RotCurveKey *p_keys, int p_count);
 	float _get_mapped_speed(float p_speed_xz) const;
+	// NEW: real foot-phase tracking (see GaitFootTiming above) - replaces
+	// the old alternator for Stop_L/Stop_R selection.
+	void _advance_gait_phase(float p_dt, float p_speed_xz);
+	bool _left_foot_down() const;
 	void _rotate_mesh(float p_dt);
 
 	// new animation-side logic
 	void _update_anim(float p_dt, const Vector3 &p_vel);
 	LocomotionFrame _resolve_motion_state(const Vector3 &p_vel);
-	bool _update_mantle_probe(MotionState &r_mantle_state) const;
+	// NEW: which of ALS's three real mantle trace contexts to test against.
+	enum class MantleContext : uint8_t {
+		GROUNDED, // manual, button-held (0.5-2.5m)
+		AUTOMATIC, // grounded, no input, short ledges only (0.4-0.8m)
+		FALLING, // airborne ledge grab (0.5-1.5m)
+	};
+	bool _update_mantle_probe(MantleContext p_context, MotionState &r_mantle_state);
+	// Real ALS CalculateLandPrediction: capsule sweep along the predicted fall
+	// direction; returns 0-1 (1 = ground right at the capsule). See the .cpp.
+	float _calculate_land_prediction();
+	// Real ALS CanSprint (ALS_Base_CharacterBP). Depends on INPUT only, never on the mesh facing.
+	bool _can_sprint() const;
+	// NEW: real ALS directly sets the actor transform each frame during
+	// mantle (confirmed via a SetActorLocationAndRotation call in the real
+	// MantleUpdate function) rather than relying on root motion - this
+	// replaces _apply_root_motion for the MANTLE_LOW/HIGH one-shot states.
+	void _apply_mantle_correction(float p_dt, bool p_high);
 	float _turn_delta_from_camera() const;
 	void _apply_root_motion(float p_dt);
 
@@ -538,12 +805,37 @@ public:
 	float get_move_turn_speed() const { return _move_turn_speed; }
 	void set_move_turn_speed(float v) { _move_turn_speed = v; }
 
-	float get_mantle_min_height() const { return _mantle_min_height; }
-	void set_mantle_min_height(float v) { _mantle_min_height = v; }
-	float get_mantle_low_max_height() const { return _mantle_low_max_height; }
-	void set_mantle_low_max_height(float v) { _mantle_low_max_height = v; }
-	float get_mantle_high_max_height() const { return _mantle_high_max_height; }
-	void set_mantle_high_max_height(float v) { _mantle_high_max_height = v; }
+	float get_mantle_falling_min_height() const { return _mantle_falling_min_height; }
+	void set_mantle_falling_min_height(float v) { _mantle_falling_min_height = v; }
+	float get_mantle_falling_low_max_height() const { return _mantle_falling_low_max_height; }
+	void set_mantle_falling_low_max_height(float v) { _mantle_falling_low_max_height = v; }
+	float get_mantle_falling_max_height() const { return _mantle_falling_max_height; }
+	void set_mantle_falling_max_height(float v) { _mantle_falling_max_height = v; }
+	float get_mantle_automatic_min_height() const { return _mantle_automatic_min_height; }
+	void set_mantle_automatic_min_height(float v) { _mantle_automatic_min_height = v; }
+	float get_mantle_automatic_max_height() const { return _mantle_automatic_max_height; }
+	void set_mantle_automatic_max_height(float v) { _mantle_automatic_max_height = v; }
+	float get_mantle_grounded_min_height() const { return _mantle_grounded_min_height; }
+	void set_mantle_grounded_min_height(float v) { _mantle_grounded_min_height = v; }
+	float get_mantle_grounded_low_max_height() const { return _mantle_grounded_low_max_height; }
+	void set_mantle_grounded_low_max_height(float v) { _mantle_grounded_low_max_height = v; }
+	float get_mantle_grounded_max_height() const { return _mantle_grounded_max_height; }
+	void set_mantle_grounded_max_height(float v) { _mantle_grounded_max_height = v; }
+	// NEW: wire this to your "hold to mantle" input action to enable the
+	// manual Grounded context (0.5-2.5m, the only one that reaches High
+	// while on the ground). No-op until you call it.
+	bool get_wants_mantle() const { return _wants_mantle; }
+	void set_wants_mantle(bool v) { _wants_mantle = v; }
+	// Debug aids (inspector). debug_anim_log: throttled animation state log in the Output
+	// panel. debug_foot_ik_off: turns the foot IK off, to isolate whether it is behind a
+	// visual problem. Both default off and change nothing unless ticked.
+	bool get_debug_anim_log() const { return _debug_anim_log; }
+	void set_debug_anim_log(bool v) {
+		_debug_anim_log = v;
+		_anim_driver.set_debug_log(v);
+	}
+	bool get_debug_foot_ik_off() const { return _debug_foot_ik_off; }
+	void set_debug_foot_ik_off(bool v);
 	float get_land_heavy_fall_speed() const { return _land_heavy_fall_speed; }
 	void set_land_heavy_fall_speed(float v) { _land_heavy_fall_speed = v; }
 	float get_turn_trigger_deg() const { return _turn_trigger_deg; }
@@ -594,3 +886,4 @@ public:
 };
 
 VARIANT_ENUM_CAST(PlayerController::RotationMode);
+VARIANT_ENUM_CAST(PlayerController::MovementModel);

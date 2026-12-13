@@ -35,8 +35,7 @@ enum class MotionState : uint8_t {
 	ROTATE,
 	JUMP,
 	FALL,
-	LAND_LIGHT,
-	LAND_HEAVY,
+	LAND,
 	LAND_ROLL,
 	MANTLE_LOW,
 	MANTLE_HIGH,
@@ -70,7 +69,6 @@ struct LocomotionFrame {
 	// PlayerController::_resolve_motion_state().
 	float blend_gait = 0.0f;
 
-
 	// NEW: stride/play-rate matching (see wrap_with_time_scale() in
 	// animation_tree_builder.cpp). anim_speed is whatever speed the active
 	// clip/blend-space was actually authored/mocapped at - PlayerController
@@ -85,6 +83,31 @@ struct LocomotionFrame {
 	float speed = 0.0f;
 	float anim_speed = 1.0f;
 
+	// NEW: continuous FallLoop -> FallLoop_Fast blend (0 = FallLoop, 1 =
+	// FallLoop_Fast), only meaningful when motion == FALL. See
+	// PlayerController::_resolve_motion_state() for how it's derived.
+	float fall_speed_ratio = 0.0f;
+
+	// NEW: real foot-phase tracking (see PlayerController::GaitFootTiming) -
+	// which foot is currently planted, sampled at the moment a stop is
+	// about to be requested. Replaces the old "just alternate" heuristic
+	// for choosing Stop_L_Down vs Stop_R_Down in AnimationDriver.
+	bool left_foot_down = false;
+
+	// NEW: continuous Land_Light -> Land_Heavy blend (0-0.75, NOT 0-1 -
+	// real ALS never reaches pure Heavy, verified from the actual
+	// TwoWayBlend node's AlphaScaleBiasClamp: InRange 7.5-15.0 m/s maps to
+	// OutRange 0.0-0.75). Replaces the old discrete "_land_heavy" boolean
+	// threshold. Only meaningful when motion == LAND.
+	float land_speed_ratio = 0.0f;
+	// Vertical velocity in m/s (+up, -falling) and the capsule-cast LandPrediction
+	// (0-1) for the real ALS Fall graph - see AnimationDriver / PlayerController.
+	float fall_velocity = 0.0f;
+	float land_prediction = 0.0f;
+	// World scale of the character mesh (ALS divides play rate by the mesh component
+	// scale; this project's controller is scaled 0.923).
+	float mesh_scale = 1.0f;
+
 	// Signed degrees the body still needs to turn to face camera_pivot's yaw.
 	// Only read when motion == TURN_IN_PLACE - the driver buckets this into
 	// L90/L180/R90/R180 and travels to the matching leaf state.
@@ -94,6 +117,9 @@ struct LocomotionFrame {
 	// PlayerController alternates this for visual variety since there's no
 	// real hand-placement detection here - see _update_mantle_probe.
 	bool mantle_use_right_hand = false;
+	// Seconds into the mantle clip to start at (real ALS Montage_Play
+	// InTimeToStartMontageAt) - height-dependent, see PlayerController.
+	float mantle_start_position_s = 0.0f;
 
 	// Only read when motion == GET_UP. Set via request_get_up().
 	bool get_up_from_back = false;
